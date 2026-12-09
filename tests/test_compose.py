@@ -454,10 +454,14 @@ class TestComposeUniversal(unittest.TestCase):
         self.assertEqual(sum(1 for c in cs if c["level"] == "error"), 0)
         self.assertLessEqual(len(plan["units"]), 3)
         self.assertEqual(len(img_tasks), 4)
-        # Image tasks use Brand Kit product ref, NEVER raw source frames!
+        # Image tasks NEVER use raw source frames; Brand Kit product plate scopes strictly to product shots (3, 4)!
+        by_shot = {int(t["shot"]): t for t in img_tasks}
         for t in img_tasks:
             self.assertEqual(t["source_frame"], "")
-            self.assertTrue(any("acme_350ml_front_hero.jpg" in r for r in t["refs"]))
+        self.assertFalse(any("acme_350ml_front_hero.jpg" in r for r in by_shot[1]["refs"]))
+        self.assertFalse(any("acme_350ml_front_hero.jpg" in r for r in by_shot[2]["refs"]))
+        self.assertTrue(any("acme_350ml_front_hero.jpg" in r for r in by_shot[3]["refs"]))
+        self.assertTrue(any("acme_350ml_front_hero.jpg" in r for r in by_shot[4]["refs"]))
 
     # ---------------- 4. Frankenspot Protection Guards ----------------
     def test_frankenspot_look_lock_enforcement(self) -> None:
@@ -797,6 +801,57 @@ class TestComposeUniversal(unittest.TestCase):
         pjson = json.loads((out / "remake" / "plan.json").read_text(encoding="utf-8"))
         self.assertTrue(pjson["checks_ok"])
         self.assertLessEqual(len(pjson["units"]), 3)
+        # Verify Brand Kit product refs are scoped strictly to product shots (3, 4, 5), NOT non-product shots (1, 2)!
+        tasks_by_shot = {int(t["shot"]): t for t in pjson["image_tasks"]}
+        self.assertEqual(tasks_by_shot[1]["product_refs"], [])
+        self.assertEqual(tasks_by_shot[2]["product_refs"], [])
+        self.assertFalse(any("brasi_350ml" in r for r in tasks_by_shot[1]["refs"]))
+        # Shot #2 should lock onto Shot #1's Mantiqueira Grower character anchor even though global product swaps exist!
+        self.assertTrue(any("shot #1" in r.lower() for r in tasks_by_shot[2]["refs"]), tasks_by_shot[2]["refs"])
+        # Product shots (3, 4, 5) DO receive Brasi bottle plates AND Shot #3/#4 ALSO keep Shot #1's character anchor!
+        for sidx in (3, 4, 5):
+            self.assertTrue(any("brasi_350ml" in r for r in tasks_by_shot[sidx]["product_refs"]), tasks_by_shot[sidx])
+        self.assertTrue(any("shot #1" in r.lower() for r in tasks_by_shot[3]["refs"]), tasks_by_shot[3]["refs"])
+
+    def test_camera_borrows_strip_reference_object_composition_nouns(self) -> None:
+        ref_dir = _make_mock_ref(
+            self.tmp / "ref_jeep",
+            name="ref_jeep",
+            style="Moody rainy night thriller",
+            lighting="Low-key night",
+            grade="Cool blue shadows",
+            durations=[4.0, 4.0],
+            shot_sizes=["close-up", "medium close-up"],
+            camera_moves=["static", "push-in"],
+        )
+        # Inject realistic VLM object-noun composition captions into the decomposed reference
+        b_ref = read_json(ref_dir / "breakdown.json")
+        b_ref["shots"][0]["vlm"]["aspects"]["framing"]["composition"] = "Two plastic water cups placed side by side on a Jeep dashboard"
+        b_ref["shots"][0]["aspects"]["framing"]["result"]["composition"] = "Two plastic water cups placed side by side on a Jeep dashboard"
+        (ref_dir / "breakdown.json").write_text(json.dumps(b_ref), encoding="utf-8")
+
+        out = self.tmp / "no_noun_leak"
+        spec = {
+            "title": "Clean Borrow Spot",
+            "mode": "ai",
+            "refs": {"jeep": str(ref_dir)},
+            "look_lock": {"style": "Sunlit 35mm Kodak Vision3 Mediterranean olive grove"},
+            "camera_borrows": [{"shot": 1, "ref": "jeep", "ref_shot": 1}],
+            "shots": [
+                {"duration": 4.0, "description": "Silver-green olive branch trembling in golden morning light."},
+                {"duration": 4.0, "description": "Wide panoramic horizon over terraced hills."},
+            ],
+        }
+        compose_project(spec, out, run_plan=True)
+        b_out = read_json(out / "breakdown.json")
+        p_out = read_json(out / "remake" / "plan.json")
+        # Borrowed framing telemetry keeps shot_size/camera_angle, NEVER "water cups" or "Jeep dashboard"!
+        shot1_blob = json.dumps(b_out["shots"][0]) + json.dumps(p_out["image_tasks"][0])
+        self.assertNotIn("water cups", shot1_blob.lower())
+        self.assertNotIn("jeep dashboard", shot1_blob.lower())
+        self.assertEqual(b_out["shots"][0]["vlm"]["shot_size"], "close-up")
+        # English fallback still prompt includes look_lock style!
+        self.assertIn("Kodak Vision3", p_out["image_tasks"][0]["prompt"])
 
 
 if __name__ == "__main__":

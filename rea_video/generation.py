@@ -49,6 +49,7 @@ INSERT_LABELS = ("code_render", "screen_capture", "still_motion", "static_hold")
 INTENT_FILE = Path("remake") / "intent.yaml"
 REDRAWN_DIR = Path("remake") / "redrawn"
 PROMPTS_FILE = Path("remake") / "prompts.json"
+IMAGE_PROMPTS_FILE = Path("remake") / "image_prompts.json"
 PLAN_FILE = Path("remake") / "plan.json"
 PLAN_SCHEMA_VERSION = 1
 
@@ -117,7 +118,12 @@ def clean_intent(d) -> dict:
             continue
         img = s.get("image")
         img = str(Path(img).expanduser().resolve()) if isinstance(img, str) and img.strip() else None
-        out["swaps"].append({"from": str(s.get("from") or "").strip(), "to": str(s.get("to") or "").strip(), "image": img})
+        sw_clean: dict = {"from": str(s.get("from") or "").strip(), "to": str(s.get("to") or "").strip(), "image": img}
+        if isinstance(s.get("shots"), list):
+            sw_shots = sorted({int(x) for x in s["shots"] if isinstance(x, (int, float)) and int(x) > 0})
+            if sw_shots:
+                sw_clean["shots"] = sw_shots
+        out["swaps"].append(sw_clean)
     if isinstance(d.get("adapt"), list):  # present, even empty = the source actions were checked against the new subject
         out["adapt"] = []
         for x in d["adapt"]:
@@ -169,6 +175,26 @@ def save_prompts(out: Path, prompts: dict[str, str]) -> Path:
     p.parent.mkdir(parents=True, exist_ok=True)
     clean = {k: v.strip() for k, v in prompts.items() if isinstance(k, str) and isinstance(v, str) and v.strip()}
     p.write_text(json.dumps(clean, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    return p
+
+
+def load_image_prompts(out: Path) -> dict[str, str]:
+    """remake/image_prompts.json: {"shot001": "<compiled photographic prompt>", ...}."""
+    p = Path(out) / IMAGE_PROMPTS_FILE
+    try:
+        got = json.loads(p.read_text(encoding="utf-8")) if p.is_file() else {}
+    except (OSError, ValueError):
+        return {}
+    return {k: v for k, v in got.items() if isinstance(v, str) and v.strip()} if isinstance(got, dict) else {}
+
+
+def save_image_prompts(out: Path, prompts: dict[str, str]) -> Path:
+    p = Path(out) / IMAGE_PROMPTS_FILE
+    p.parent.mkdir(parents=True, exist_ok=True)
+    clean = {k: v.strip() for k, v in prompts.items() if isinstance(k, str) and isinstance(v, str) and v.strip()}
+    tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(clean, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, p)
     return p
 
 
@@ -791,7 +817,7 @@ def part_starts(b: dict) -> set[int]:
 def _fallback_image_prompt(r: dict, style_str: str, aspect_ratio: str) -> str:
     """Reverse-engineered still-image prompt for a shot: explicit image_prompt first, else synthesized from framing + description + style."""
     p = shot_prompts(r)
-    if lang() == "zh" and p.get("image_prompt"):
+    if p.get("image_prompt"):
         return p["image_prompt"]
     orient = {"9:16": T("竖屏 9:16", "Vertical 9:16"), "16:9": T("横屏 16:9", "Horizontal 16:9"),
               "1:1": T("方形 1:1", "Square 1:1"), "3:4": T("竖屏 3:4", "Vertical 3:4"),
@@ -799,13 +825,13 @@ def _fallback_image_prompt(r: dict, style_str: str, aspect_ratio: str) -> str:
     fr_loc, fr_en = framing_words(r)
     fr = fr_en if lang() == "en" else fr_loc
     desc = (p.get("video_prompt_en") if lang() == "en" else None) or shot_description(r) or _shot_text(r)
-    bits = [x for x in (orient, fr, desc, style_str if lang() == "zh" else "") if x]
+    bits = [x for x in (orient, fr, desc, style_str) if x]
     sep = "。" if lang() == "zh" else ". "
     return sep.join(x.rstrip("。. ") for x in bits)
 
 
 def build_image_tasks(b: dict, units: list[dict], intent: dict) -> list[dict]:
-    """Plan upstream still-image generation (Text-to-Image vs Image-to-Image) with reverse-engineered prompts and reference files."""
+    """Plan upstream still-image generation (Text-to-Image vs Image-to-Image) with shot-scoped swaps and composable character anchors."""
     gen_ids = list(dict.fromkeys(s for u in units for s in u.get("shots") or []))
     if not gen_ids or all(u.get("strategy") == "text" for u in units):
         return []
@@ -814,8 +840,8 @@ def build_image_tasks(b: dict, units: list[dict], intent: dict) -> list[dict]:
     style_str = str(cast.get("style") or "").strip()
     ar = str((b.get("source") or {}).get("aspect_ratio") or "9:16")
     swaps = [s for s in (intent.get("swaps") or []) if s.get("from") or s.get("to") or s.get("image")]
-    # recurring characters across >= 2 generated shots: first shot establishes anchor image, later shots use I2I reference
-    recurring_anchor: dict[int, tuple[int, str]] = {}
+    # recurring characters across >= 2 generated shots: first shot establishes anchor image, later shots reference all active anchors
+    recurring_anchors: dict[int, list[tuple[int, str]]] = {}
     anchor_shots: set[int] = set()
     for ch in cast.get("characters") or []:
         c_shots = [i for i in (ch.get("shots") or []) if i in gen_ids]
@@ -824,7 +850,9 @@ def build_image_tasks(b: dict, units: list[dict], intent: dict) -> list[dict]:
             anchor_shots.add(anchor)
             cname = str(ch.get("name") or ch.get("id") or T("主角", "character"))
             for s_idx in c_shots[1:]:
-                recurring_anchor.setdefault(s_idx, (anchor, cname))
+                lst = recurring_anchors.setdefault(s_idx, [])
+                if not any(a == anchor for a, _ in lst):
+                    lst.append((anchor, cname))
     tasks: list[dict] = []
     img_ref = str(intent.get("image_ref") or "auto").strip().lower()
     for idx in gen_ids:
@@ -834,28 +862,39 @@ def build_image_tasks(b: dict, units: list[dict], intent: dict) -> list[dict]:
         u = next((u for u in units if idx in u["shots"]), {})
         first_ref = (r.get("assets") or {}).get("first_frame") or ""
         base_p = _fallback_image_prompt(r, style_str, ar)
-        if swaps:
+        shot_swaps = [s for s in swaps if not s.get("shots") or idx in s["shots"]]
+        shot_anchors = recurring_anchors.get(idx) or []
+        product_ref_paths: list[str] = []
+
+        if shot_swaps or shot_anchors:
+            refs_in: list[str] = []
+            prefixes: list[str] = []
             ctrl_ref = f"remake/refs/shot{idx:03d}_{img_ref}.jpg" if img_ref in ("depth", "edge") else ("" if img_ref == "none" else first_ref)
-            refs_in = ([f"`{ctrl_ref}`" + (T("（结构控制图定空间构图）", " (structural control frame for spatial layout)") if img_ref in ("depth", "edge")
-                                           else T("（原片首帧定构图与光影）", " (source first frame for composition and lighting)"))] if ctrl_ref else [])
-            refs_in += [f"`{Path(s['image']).name}`" + (T("（{w}）", " ({w})", w=s.get("to") or T("替换主体", "replacement subject"))) for s in swaps if s.get("image")]
+            if ctrl_ref:
+                refs_in.append(f"`{ctrl_ref}`" + (T("（结构控制图定空间构图）", " (structural control frame for spatial layout)") if img_ref in ("depth", "edge")
+                                                  else T("（原片首帧定构图与光影）", " (source first frame for composition and lighting)")))
+            for anchor, cname in shot_anchors:
+                refs_in.append(T("镜头 #{a} 生成的首帧基准图（锁 {n} 外观服饰）", "anchor frame from shot #{a} (locks {n} look and outfit)", a=anchor, n=cname))
+                prefixes.append(T("保持与镜头 #{a} 基准图完全一致的 {n} 五官与服装", "Keep the exact facial features and outfit of {n} from shot #{a}'s anchor image", a=anchor, n=cname))
+            for s in shot_swaps:
+                if s.get("image"):
+                    product_ref_paths.append(str(s["image"]))
+                    refs_in.append(f"`{Path(s['image']).name}`" + T("（{w}）", " ({w})", w=s.get("to") or T("替换主体", "replacement subject")))
+                if s.get("from"):
+                    prefixes.append(_swap_line(s))
+                elif s.get("to"):
+                    prefixes.append(T("画面包含精确匹配的 {w}", "Feature the exact {w} from the reference plate", w=s["to"]))
             method = "i2i" if refs_in else "t2i"
-            method_zh = (T("图生图（保留原片构图换主体）", "image-to-image (keep composition, swap subject)") if ctrl_ref
-                         else T("图生图（按品牌/主体参考图生成首帧）", "image-to-image (from subject/brand reference images)") if refs_in
-                         else T("纯文生图（按替换主体描述生成）", "pure text-to-image (swapped subject by description)"))
-            swap_txt = semi().join(_swap_line(s) for s in swaps)
-            prompt = (f"{swap_txt}。{base_p}" if lang() == "zh" else f"{swap_txt}. {base_p}").strip(" 。.")
-        elif idx in recurring_anchor:
-            anchor, cname = recurring_anchor[idx]
-            method = "i2i"
-            method_zh = T("图生图 / 多图参考生图（锁角色外观）", "image-to-image / reference edit (lock character look)")
-            refs_in = [T("镜头 #{a} 生成的首帧基准图（锁 {n} 外观服饰）", "anchor frame from shot #{a} (locks {n} look and outfit)", a=anchor, n=cname)]
-            if img_ref in ("depth", "edge"):
-                refs_in.append(f"`remake/refs/shot{idx:03d}_{img_ref}.jpg`" + T("（结构控制图定本镜景别与机位）", " (structural frame for shot framing and pose)"))
-            elif img_ref != "none" and first_ref:
-                refs_in.append(f"`{first_ref}`" + T("（原片首帧：对照本镜景别与构图）", " (source first frame: shot framing and pose reference)"))
-            prefix = T("保持与镜头 #{a} 基准图完全一致的人物五官与服装：", "Keep the exact facial features and outfit from shot #{a}'s anchor image: ", a=anchor)
-            prompt = (prefix + base_p).strip()
+            if shot_swaps and shot_anchors:
+                method_zh = T("多图参考生图（锁角色基准 + 品牌产品）", "multi-reference I2I (character anchor + brand/subject plate)")
+            elif shot_swaps:
+                method_zh = (T("图生图（保留原片构图换主体）", "image-to-image (keep composition, swap subject)") if ctrl_ref
+                             else T("图生图（按品牌/主体参考图生成首帧）", "image-to-image (from subject/brand reference images)") if refs_in
+                             else T("纯文生图（按替换主体描述生成）", "pure text-to-image (swapped subject by description)"))
+            else:
+                method_zh = T("图生图 / 多图参考生图（锁角色外观）", "image-to-image / reference edit (lock character look)")
+            pref_txt = semi().join(prefixes)
+            prompt = (f"{pref_txt}。{base_p}" if lang() == "zh" else f"{pref_txt}. {base_p}").strip(" 。.") if pref_txt else base_p
         elif img_ref == "none":
             method = "t2i"
             method_zh = (T("纯文生图（不垫原片帧；兼作后续镜头角色基准图）", "pure text-to-image (no source frame; serves as character anchor)")
@@ -889,22 +928,25 @@ def build_image_tasks(b: dict, units: list[dict], intent: dict) -> list[dict]:
                          T("文生图（或垫原片首帧做构图参考图生图）", "text-to-image (or low-denoise I2I from source frame)"))
             refs_in = ([f"`{first_ref}`" + T("（原片首帧：构图与画风对照）", " (source first frame: composition and style reference)")] if first_ref else [])
             prompt = base_p
-        tasks.append({"shot": idx, "role": "first_frame", "role_zh": T("首帧图", "first frame"),
-                      "method": method, "method_zh": method_zh, "image_ref": img_ref, "refs": refs_in, "prompt": prompt,
+        target_rel = f"remake/redrawn/shot{idx:03d}.png"
+        tasks.append({"id": Path(target_rel).stem, "shot": idx, "role": "first_frame", "role_zh": T("首帧图", "first frame"),
+                      "method": method, "method_zh": method_zh, "image_ref": img_ref, "refs": refs_in,
+                      "product_refs": product_ref_paths, "prompt": prompt,
                       "source_frame": first_ref, "t": round(r["start"] + min(0.25, r["duration"] / 3), 3),
-                      "target": f"remake/redrawn/shot{idx:03d}.png"})
+                      "target": target_rel})
         if u.get("strategy") == "frames" and wants_last_frame(u):
             last_ref = (r.get("assets") or {}).get("last_frame") or ""
             l_refs = [T("本镜已生成的首帧图", "this shot's generated first frame")]
             if last_ref:
                 l_refs.append(f"`{last_ref}`" + T("（原片尾帧落幅对照）", " (source last-frame framing reference)"))
-            tasks.append({"shot": idx, "role": "last_frame", "role_zh": T("尾帧图", "last frame"),
+            l_target = f"remake/redrawn/{u['id']}_last.png"
+            tasks.append({"id": Path(l_target).stem, "shot": idx, "role": "last_frame", "role_zh": T("尾帧图", "last frame"),
                           "method": "i2i", "method_zh": T("图生图（由首帧推尾帧状态）", "image-to-image (derive end state from first frame)"),
-                          "refs": l_refs,
+                          "refs": l_refs, "product_refs": product_ref_paths,
                           "prompt": T("在本镜首帧图基础上，按动作结束状态微调画面落幅：{m}",
                                       "From this shot's first frame, adjust to the ending pose and framing: {m}",
                                       m=_motion_text(r, en=lang() == "en")),
-                          "source_frame": last_ref, "target": f"remake/redrawn/{u['id']}_last.png"})
+                          "source_frame": last_ref, "target": l_target})
     return tasks
 
 
@@ -1025,10 +1067,12 @@ def prompts_map_sha256(prompts: dict[str, str]) -> str:
 
 
 def build_compiled_plan(out: Path, plan: dict, breakdown: dict | None = None,
-                        prompts: dict[str, str] | None = None) -> dict:
+                        prompts: dict[str, str] | None = None,
+                        image_prompts: dict[str, str] | None = None) -> dict:
     """Build the canonical schema_version=1 remake/plan.json payload with cryptographic digests."""
     out_resolved = Path(out).expanduser().resolve()
     raw_prompts = load_prompts(out_resolved) if prompts is None else prompts
+    raw_img_prompts = load_image_prompts(out_resolved) if image_prompts is None else image_prompts
     src = (breakdown or {}).get("source") or {}
     units_in = plan.get("units") or []
     active_prompts: dict[str, str] = {}
@@ -1066,6 +1110,28 @@ def build_compiled_plan(out: Path, plan: dict, breakdown: dict | None = None,
             "prompt_source": p_src,
             "prompt_sha256": p_sha,
         })
+    active_img_prompts: dict[str, str] = {}
+    compiled_img_tasks: list[dict] = []
+    for t in plan.get("image_tasks") or []:
+        if not isinstance(t, dict):
+            continue
+        t2 = dict(t)
+        tid = str(t2.get("id") or Path(str(t2.get("target") or f"shot{int(t2.get('shot') or 0):03d}.png")).stem)
+        t2["id"] = tid
+        draft_ip = str(t2.get("draft_prompt") or t2.get("prompt") or "").strip()
+        t2["draft_prompt"] = draft_ip
+        final_ip = str(raw_img_prompts.get(tid) or "").strip()
+        if final_ip:
+            active_img_prompts[tid] = final_ip
+            t2["prompt"] = final_ip
+            t2["prompt_source"] = "image_prompts.json"
+            t2["prompt_sha256"] = prompt_sha256(final_ip)
+        else:
+            t2["prompt"] = draft_ip
+            t2["prompt_source"] = "draft"
+            t2["prompt_sha256"] = None
+        compiled_img_tasks.append(t2)
+
     cs = list(plan.get("checks") or [])
     checks_errors = sum(1 for c in cs if isinstance(c, dict) and c.get("level") == "error")
     dur = src.get("duration")
@@ -1085,11 +1151,12 @@ def build_compiled_plan(out: Path, plan: dict, breakdown: dict | None = None,
         "discontinuous_montage": bool(plan.get("discontinuous_montage")),
         "rules": dict(plan.get("rules") or {}),
         "units": compiled_units,
-        "image_tasks": list(plan.get("image_tasks") or []),
+        "image_tasks": compiled_img_tasks,
         "checks": cs,
         "checks_errors": checks_errors,
         "checks_ok": checks_errors == 0,
         "prompts_sha256": prompts_map_sha256(active_prompts),
+        "image_prompts_sha256": prompts_map_sha256(active_img_prompts),
     }
     # Normalize JSON types (e.g. Path/numpy scalars) before hashing so re-parsing plan.json reproduces plan_sha256 bit-for-bit.
     payload = json.loads(json.dumps(payload, ensure_ascii=False, default=_json_default))
@@ -1099,12 +1166,13 @@ def build_compiled_plan(out: Path, plan: dict, breakdown: dict | None = None,
 
 
 def write_compiled_plan(out: Path, plan: dict, breakdown: dict | None = None,
-                        prompts: dict[str, str] | None = None) -> Path:
+                        prompts: dict[str, str] | None = None,
+                        image_prompts: dict[str, str] | None = None) -> Path:
     """Atomically write <out>/remake/plan.json (temp file + os.replace)."""
     out_resolved = Path(out).expanduser().resolve()
     dst = out_resolved / PLAN_FILE
     dst.parent.mkdir(parents=True, exist_ok=True)
-    payload = build_compiled_plan(out_resolved, plan, breakdown=breakdown, prompts=prompts)
+    payload = build_compiled_plan(out_resolved, plan, breakdown=breakdown, prompts=prompts, image_prompts=image_prompts)
     tmp = dst.with_name(f"{dst.name}.{os.getpid()}.tmp")
     tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     os.replace(tmp, dst)
@@ -1478,6 +1546,121 @@ def rewrite_prompts(plan: dict, out: Path, client=None) -> dict[str, str]:
         LOG.warning("rewrite_prompts skipped %d unit(s) that still failed lint: %s", len(pending), feedback)
     if got:
         save_prompts(out, got)
+    return got
+
+
+IMAGE_REWRITE_TEMPLATE = """You are an elite commercial cinematographer and still-photography prompt director for Seedream 5.5.
+Compile each shot's draft still task into a clean, photographic, production-ready keyframe prompt locked to ONE cohesive film world.
+
+Global Look Lock (apply consistently across EVERY shot):
+{look_json}
+
+Target aspect ratio: {aspect_ratio}
+
+Craft & validation rules your output MUST satisfy:
+- Output ONLY a valid JSON object: {{"image_prompts": {{"shot001": "...", ...}}}} with one string per task id.
+- Write concrete cinema photography (lens focal length, natural light direction, atmospheric depth, authentic candid human staging, tactile real-world textures).
+- NEVER write staged symmetrical stock-parade framing, cartoon heavenly spotlights/God-beams, cliché posed looks, or leftover nouns from reference videos.
+- Respect true physical scale (e.g. a 350ml bottle is compact and palm-sized, never oversized).
+- Only include a brand product or character when that shot's task actually calls for it. Never force a product into non-product opening shots.
+- Address uploaded reference images ONLY up to the exact count listed for that task (`Image 1`, `Image 2`, ...), clearly stating what each Image locks (character likeness, exact product bottle, or first-frame layout).
+- NEVER use negative-prompt syntax (`--no`, `negative prompt:`) and NEVER include on-screen subtitles/watermarks unless explicitly requested.
+
+Still tasks to compile:
+{tasks_json}
+"""
+
+
+def _lint_image_prompt(text: str, n_images: int) -> list[str]:
+    errs: list[str] = []
+    if not text.strip():
+        return ["empty still prompt"]
+    if re.search(r"(?:^|\s)--no\s+\w|\bnegative\s+prompt\s*:", text, re.I):
+        errs.append("contains forbidden negative-prompt syntax (--no / 'negative prompt:')")
+    imgs = [int(x) for p in TAG_RES for x in re.findall(p, text)] + [int(x) + 1 for x in re.findall(ZERO_TAG_RE, text)]
+    if imgs and max(imgs) > n_images:
+        errs.append(f"refers to Image {max(imgs)} but only {n_images} reference image(s) are sent")
+    if len(_EN_WORD_RE.findall(text)) > 450:
+        errs.append("exceeds 450 English words (keep keyframe prompts tight and concrete)")
+    return errs
+
+
+def rewrite_image_prompts(plan: dict, out: Path, breakdown: dict | None = None, client=None) -> dict[str, str]:
+    """Compile every image_task in `plan` into photographic, look-locked prompts in `remake/image_prompts.json`."""
+    tasks = [t for t in (plan.get("image_tasks") or []) if isinstance(t, dict)]
+    if not tasks:
+        return {}
+    if client is None:
+        from .vlm import make_client
+
+        client = make_client(Path(out) / "vlm_cache")
+    if client is None:
+        raise RuntimeError("no LLM/VLM configured (set GEMINI_API_KEY or REA_VLM_BASE_URL / REA_VLM_API_KEY / REA_VLM_MODEL)")
+
+    b = breakdown or {}
+    ar = str((b.get("source") or {}).get("aspect_ratio") or plan.get("aspect_ratio") or "16:9")
+    look = (((b.get("compose_meta") or {}).get("layers") or {}).get("look_lock") or {})
+    if not look:
+        cast_style = str((entities.cast(b) or {}).get("style") or "").strip()
+        look = {"style": cast_style} if cast_style else {"style": "cohesive natural 35mm cinema photography"}
+
+    shots_by_idx = {int(r.get("index") or 0): r for r in (b.get("shots") or []) if isinstance(r, dict)}
+    task_specs = []
+    for t in tasks:
+        tid = str(t.get("id") or Path(str(t.get("target") or f"shot{int(t.get('shot') or 0):03d}.png")).stem)
+        sidx = int(t.get("shot") or 0)
+        sh = shots_by_idx.get(sidx) or {}
+        fr_res = ((sh.get("aspects") or {}).get("framing") or {}).get("result") or {}
+        refs_in = [{"index": i, "tag": f"Image {i}", "what": r} for i, r in enumerate(t.get("refs") or [], 1)]
+        task_specs.append({
+            "id": tid,
+            "shot": sidx,
+            "role": t.get("role", "first_frame"),
+            "method": t.get("method", "t2i"),
+            "shot_size": fr_res.get("shot_size") or (sh.get("vlm") or {}).get("shot_size") or "",
+            "camera_angle": fr_res.get("camera_angle") or "",
+            "description": shot_description(sh) if sh else "",
+            "uploaded_images": refs_in,
+            "draft_prompt": str(t.get("draft_prompt") or t.get("prompt") or ""),
+        })
+
+    base_prompt = IMAGE_REWRITE_TEMPLATE.format(
+        look_json=json.dumps(look, ensure_ascii=False, indent=2),
+        aspect_ratio=ar,
+        tasks_json=json.dumps(task_specs, ensure_ascii=False, indent=2),
+    )
+    got = dict(load_image_prompts(out))
+    pending = list(task_specs)
+    feedback = ""
+    for _attempt in range(2):
+        if not pending:
+            break
+        ask = base_prompt if not feedback else (base_prompt + "\n\nFix these validation errors from your previous attempt:\n" + feedback)
+        ans = client.ask_json(ask, media=[], max_tokens=4096)
+        raw_map = ans.get("image_prompts") if isinstance(ans.get("image_prompts"), dict) else ans
+        bad_lines = []
+        still_pending = []
+        for ts in pending:
+            tid = ts["id"]
+            cand = str((raw_map or {}).get(tid) or "").strip()
+            if not cand:
+                still_pending.append(ts)
+                bad_lines.append(f"- {tid}: missing from JSON output")
+                continue
+            errs = _lint_image_prompt(cand, len(ts["uploaded_images"]))
+            if errs:
+                still_pending.append(ts)
+                bad_lines.append(f"- {tid}: " + "; ".join(errs))
+            else:
+                got[tid] = cand
+        pending = still_pending
+        feedback = "\n".join(bad_lines)
+    if pending:
+        from .util import LOG
+
+        LOG.warning("rewrite_image_prompts skipped %d task(s) that still failed lint: %s", len(pending), feedback)
+    if got:
+        save_image_prompts(out, got)
     return got
 
 

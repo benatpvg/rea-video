@@ -831,6 +831,19 @@ def _map_pacing_durations(pacing_durs: list[float], n_target: int) -> list[float
     return [pacing_durs[i % len(pacing_durs)] for i in range(n_target)]
 
 
+def _strip_framing_nouns(obj: Any) -> Any:
+    """Remove free-text reference-object `composition` captions from borrowed framing telemetry
+    while keeping pure optical/geometric fields (shot_size, camera_angle, position, center_x/y, area)."""
+    if not isinstance(obj, dict):
+        return copy.deepcopy(obj)
+    out: dict[str, Any] = {}
+    for k, v in obj.items():
+        if k == "composition":
+            continue
+        out[k] = _strip_framing_nouns(v) if isinstance(v, dict) else copy.deepcopy(v)
+    return out
+
+
 def _extract_camera_borrow(ref: dict[str, Any], ref_shot_idx: int, fields: list[str] | None = None) -> dict[str, Any]:
     """Extract ONLY pixel-free camera/framing/transition/acting craft telemetry from a ref shot."""
     shots = ref["breakdown"].get("shots") or []
@@ -876,9 +889,9 @@ def _extract_camera_borrow(ref: dict[str, Any], ref_shot_idx: int, fields: list[
 
     if allowed & {"framing", "shot_size", "camera_angle"}:
         if src_asp.get("framing"):
-            out["aspects"]["framing"] = copy.deepcopy(src_asp["framing"])
+            out["aspects"]["framing"] = _strip_framing_nouns(src_asp["framing"])
         if src_vlm_asp.get("framing"):
-            out["vlm_aspects"]["framing"] = copy.deepcopy(src_vlm_asp["framing"])
+            out["vlm_aspects"]["framing"] = _strip_framing_nouns(src_vlm_asp["framing"])
         if src_vlm.get("shot_size"):
             out["shot_size"] = str(src_vlm["shot_size"])
         borrowed_fields.append("framing")
@@ -1362,11 +1375,9 @@ def _build_shot_record(
         or ((cloned_shot or {}).get("vlm") or {}).get("camera_move")
         or "static"
     ).strip()
-    composition = str(
-        raw_shot.get("composition")
-        or (((borrow or {}).get("vlm_aspects") or {}).get("framing") or {}).get("composition")
-        or ""
-    ).strip()
+    # Never leak free-text reference-object composition captions from camera_borrows;
+    # only honor composition explicitly authored on this shot.
+    composition = str(raw_shot.get("composition") or "").strip()
 
     transition_in = str(
         raw_shot.get("transition_in")
@@ -1595,6 +1606,64 @@ def _build_shot_record(
 # ---------------------------------------------------------------- Intent construction
 
 
+def _infer_product_shots(
+    spec: dict,
+    raw_shots: list[dict[str, Any]],
+    brand_kit: dict[str, Any],
+) -> list[int]:
+    """Identify which shot indices (1-based) actually show the brand product so Brand Kit plates
+    never pollute non-product shots in composed/original commercials."""
+    if not raw_shots:
+        return []
+    explicit_spec = spec.get("product_shots")
+    if isinstance(explicit_spec, list):
+        valid = sorted({int(x) for x in explicit_spec if isinstance(x, (int, float)) and 1 <= int(x) <= len(raw_shots)})
+        if valid:
+            return valid
+
+    terms: set[str] = set()
+    bname = str(brand_kit.get("brand_name") or "").strip().lower()
+    if len(bname) >= 3:
+        terms.add(bname)
+    for pr in brand_kit.get("product_refs") or []:
+        for key in ("id", "label"):
+            val = str(pr.get(key) or "").strip().lower()
+            for tok in re.findall(r"[a-z0-9]+", val):
+                if len(tok) >= 4 and tok not in ("front", "back", "side", "angle", "hero", "shot", "plate", "brand", "image", "photo", "pack", "woodcap", "350ml", "500ml", "750ml"):
+                    terms.add(tok)
+    terms.update({"bottle", "packshot", "product"})
+
+    explicit_on: list[int] = []
+    matched: list[int] = []
+    for i, sh in enumerate(raw_shots, 1):
+        if sh.get("show_product") is False:
+            continue
+        if sh.get("show_product") is True or sh.get("product_refs") or sh.get("brand_refs"):
+            explicit_on.append(i)
+            continue
+        blob_parts = [
+            str(sh.get("description") or ""),
+            str(sh.get("prompt") or ""),
+            str(sh.get("video_prompt") or ""),
+            str(sh.get("image_prompt") or ""),
+            str(sh.get("beat") or ""),
+            str(sh.get("action") or ""),
+            " ".join(str(x) for x in (sh.get("characters") or [])),
+            " ".join(str(x) for x in (sh.get("entities") or [])),
+            " ".join(str(x) for x in (sh.get("props") or [])),
+        ]
+        blob = " ".join(blob_parts).lower()
+        if any(re.search(rf"\b{re.escape(t)}\b", blob) for t in terms):
+            matched.append(i)
+
+    if explicit_on:
+        return sorted(set(explicit_on + matched))
+    if matched:
+        return sorted(set(matched))
+    # Default for composed spots with Brand Kit product plates: hero landing shot (last shot)
+    return [len(raw_shots)]
+
+
 def _build_intent(
     spec: dict,
     refs: dict[str, dict[str, Any]],
@@ -1602,8 +1671,9 @@ def _build_intent(
     compose_mode: str,
     cloned_verbatim: bool,
     source_video_exists: bool,
+    raw_shots: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Build remake/intent.yaml payload with safe video_ref/image_ref and Brand Kit swaps."""
+    """Build remake/intent.yaml payload with safe video_ref/image_ref and shot-scoped Brand Kit swaps."""
     n_refs = len(refs)
     model = str(spec.get("model") or DEFAULT_MODEL).strip()
 
@@ -1636,6 +1706,11 @@ def _build_intent(
             eff_vref = req_vref if req_vref in ("none", "depth", "edge") else "none"
             eff_iref = req_iref if req_iref in ("none", "depth", "edge") else "none"
 
+    is_composed_original = (n_refs != 1) or (not cloned_verbatim)
+    product_shots = _infer_product_shots(spec, raw_shots or [], brand_kit) if (is_composed_original and raw_shots) else []
+    if product_shots:
+        brand_kit["product_shots"] = product_shots
+
     swaps: list[dict[str, Any]] = []
     seen_swap_imgs: set[str] = set()
     if compose_mode in ("ai", "match"):
@@ -1645,13 +1720,18 @@ def _build_intent(
             img = str(_resolve_path(sw["image"])) if sw.get("image") else None
             if img:
                 seen_swap_imgs.add(img)
-            swaps.append({
+            sw_entry: dict[str, Any] = {
                 "from": str(sw.get("from") or "").strip(),
                 "to": str(sw.get("to") or "").strip(),
                 "image": img,
-            })
+            }
+            if isinstance(sw.get("shots"), list):
+                sw_shots = sorted({int(x) for x in sw["shots"] if isinstance(x, (int, float)) and int(x) > 0})
+                if sw_shots:
+                    sw_entry["shots"] = sw_shots
+            swaps.append(sw_entry)
 
-        # Wire Brand Kit product_refs automatically (all explicit refs, or primary auto-discovered hero plate)
+        # Wire Brand Kit product_refs automatically (scoped strictly to product_shots on composed spots!)
         bk_prods = [p for p in (brand_kit.get("product_refs") or []) if p.get("path")]
         explicit_prods = [p for p in bk_prods if p.get("explicit")]
         chosen_prods = explicit_prods if explicit_prods else (bk_prods[:1] if not swaps else [])
@@ -1660,11 +1740,15 @@ def _build_intent(
             if p_str in seen_swap_imgs:
                 continue
             seen_swap_imgs.add(p_str)
-            swaps.append({
-                "from": str(pr.get("swap_from") or "generic product").strip(),
+            pr_shots = pr.get("shots") if isinstance(pr.get("shots"), list) else product_shots
+            sw_entry = {
+                "from": str(pr.get("swap_from") or ("" if is_composed_original else "generic product")).strip(),
                 "to": str(pr.get("label") or pr.get("id") or "brand product").strip(),
                 "image": p_str,
-            })
+            }
+            if pr_shots:
+                sw_entry["shots"] = sorted({int(x) for x in pr_shots if isinstance(x, (int, float)) and int(x) > 0})
+            swaps.append(sw_entry)
 
     intent: dict[str, Any] = {
         "model": model,
@@ -1928,6 +2012,7 @@ def compose_project(
         compose_mode=compose_mode,
         cloned_verbatim=cloned_verbatim,
         source_video_exists=source_video_exists,
+        raw_shots=raw_shots,
     )
     generation.save_intent(out, intent)
 

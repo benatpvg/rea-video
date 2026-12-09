@@ -390,6 +390,13 @@ class TestCompiledPlanArtifactAndModes(unittest.TestCase):
 
             class FakeClient:
                 def ask_json(self, prompt, media=None, max_tokens=4096):
+                    if "image_prompts" in prompt:
+                        return {
+                            "image_prompts": {
+                                "shot001": "35mm Kodak Vision3 sunlit medium still of chef twisting open olive oil bottle on limestone counter.",
+                                "shot002": "35mm macro still of bright golden olive oil stream landing on torn warm focaccia in natural window light.",
+                            }
+                        }
                     return {
                         "prompts": {
                             "G1": "0-4s: Medium shot, chef twists open olive oil bottle on sunlit stone counter. 4-8s: Close-up golden pour over warm focaccia. No BGM, no subtitles."
@@ -402,10 +409,23 @@ class TestCompiledPlanArtifactAndModes(unittest.TestCase):
 
             plan_data = json.loads((tmp_path / "remake" / "plan.json").read_text(encoding="utf-8"))
             prompts_data = json.loads((tmp_path / "remake" / "prompts.json").read_text(encoding="utf-8"))
+            img_prompts_data = json.loads((tmp_path / "remake" / "image_prompts.json").read_text(encoding="utf-8"))
             _verify_plan_self_hash(self, plan_data)
             self.assertIs(plan_data["checks_ok"], True)
             self.assertEqual(plan_data["units"][0]["prompt_source"], "prompts.json")
             self.assertEqual(plan_data["units"][0]["prompt_sha256"], generation.prompt_sha256(prompts_data["G1"]))
+            self.assertEqual(plan_data["image_prompts_sha256"], generation.prompts_map_sha256(img_prompts_data))
+            self.assertEqual(len(plan_data["image_tasks"]), 2)
+            for t in plan_data["image_tasks"]:
+                tid = t["id"]
+                self.assertEqual(t["prompt_source"], "image_prompts.json")
+                self.assertEqual(t["prompt"], img_prompts_data[tid])
+                self.assertEqual(t["prompt_sha256"], generation.prompt_sha256(img_prompts_data[tid]))
+
+            # Verify still-prompt linter catches negative syntax and out-of-range Image tags
+            self.assertTrue(any("negative" in e.lower() for e in generation._lint_image_prompt("Wide grove --no text", 0)))
+            self.assertTrue(any("Image 3" in e for e in generation._lint_image_prompt("Match Image 3 bottle", 1)))
+            self.assertEqual(generation._lint_image_prompt("Match Image 1 bottle in sunlit grove.", 1), [])
 
     def test_cli_plan_zero_ai_modes_shoot_and_code(self):
         for mode, label in (("shoot", "live_action"), ("code", "code_render")):

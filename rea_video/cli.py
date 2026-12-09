@@ -835,15 +835,21 @@ def cmd_plan(args) -> int:
     set_lang(b.get("lang", "zh"))
     b = finalize(b, out, engine=m["id"])
     plan = b.get("production_plan") or {}
-    if getattr(args, "rewrite_prompts", False) and plan.get("units"):
-        from .generation import rewrite_prompts
+    if getattr(args, "rewrite_prompts", False) and (plan.get("units") or plan.get("image_tasks")):
+        from .generation import rewrite_image_prompts, rewrite_prompts
 
         _check_vlm_config()
-        rewritten = rewrite_prompts(plan, out, client=_vlm_client(out))
+        client = _vlm_client(out)
+        if plan.get("units"):
+            rewritten = rewrite_prompts(plan, out, client=client)
+            print(T("已按 {m} 的写法自动重写 {n} 段提示词 → {f}", "Rewrote {n} unit prompt(s) for {m} → {f}",
+                    m=m["id"], n=len(rewritten), f=out / "remake" / "prompts.json"))
+        if plan.get("image_tasks"):
+            rewritten_imgs = rewrite_image_prompts(plan, out, breakdown=b, client=client)
+            print(T("已编译 {n} 条关键帧生图提示词 → {f}", "Compiled {n} still keyframe prompt(s) → {f}",
+                    n=len(rewritten_imgs), f=out / "remake" / "image_prompts.json"))
         b = finalize(b, out, engine=m["id"])
         plan = b.get("production_plan") or {}
-        print(T("已按 {m} 的写法自动重写 {n} 段提示词 → {f}", "Rewrote {n} unit prompt(s) for {m} → {f}",
-                m=m["id"], n=len(rewritten), f=out / "remake" / "prompts.json"))
     plan_file = write_compiled_plan(out, plan, breakdown=b)
     from .integrations.capsule_cinema import image_ref_frames
 
