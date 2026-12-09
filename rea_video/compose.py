@@ -114,7 +114,7 @@ _SKIP_SCAN_DIRS = {
     "audio",
 }
 _SKIP_FONT_DIRS = _SKIP_SCAN_DIRS | {"commercial", "deliverables", "output", "tmp"}
-_PRODUCT_PRIORITY = ("front", "hero", "bottle", "main", "pack", "34angle", "angle", "shelf")
+_PRODUCT_PRIORITY = ("hero", "front", "primary", "main", "canonical", "product", "angle")
 
 _CAMERA_MOVE_FEATURES: dict[str, dict[str, Any]] = {
     "static": {"camera": "static_with_subject_motion", "camera_traj": "static", "zoom_per_s": 0.0, "pan_px_per_s": 0.0},
@@ -1611,8 +1611,8 @@ def _infer_product_shots(
     raw_shots: list[dict[str, Any]],
     brand_kit: dict[str, Any],
 ) -> list[int]:
-    """Identify which shot indices (1-based) actually show the brand product so Brand Kit plates
-    never pollute non-product shots in composed/original commercials."""
+    """Identify which shot indices (1-based) feature the brand subject/asset so Brand Kit plates
+    never pollute unrelated shots in composed/original productions."""
     if not raw_shots:
         return []
     explicit_spec = spec.get("product_shots")
@@ -1621,7 +1621,27 @@ def _infer_product_shots(
         if valid:
             return valid
 
-    terms: set[str] = set()
+    # 1. Match cast entities declared with kind == "product" directly via shot cast membership
+    product_cast_ids: set[str] = set()
+    product_cast_names: set[str] = set()
+    cast_spec = spec.get("cast")
+    if isinstance(cast_spec, dict):
+        for ch in cast_spec.get("characters") or []:
+            if isinstance(ch, dict) and str(ch.get("kind") or "").strip().lower() == "product":
+                cid = str(ch.get("id") or "").strip()
+                cname = str(ch.get("name") or "").strip().lower()
+                if cid:
+                    product_cast_ids.add(cid)
+                if len(cname) >= 3:
+                    product_cast_names.add(cname)
+
+    # 2. Derive domain-agnostic lexical terms strictly from this project's brand_name & product_refs
+    generic_view_words = {
+        "front", "back", "side", "angle", "hero", "main", "primary", "canonical",
+        "shot", "plate", "brand", "image", "photo", "view", "detail", "close", "wide",
+    }
+    unit_re = re.compile(r"^\d+(?:ml|oz|g|kg|lb|mm|cm|in|px|l)$", re.I)
+    terms: set[str] = set(product_cast_names)
     bname = str(brand_kit.get("brand_name") or "").strip().lower()
     if len(bname) >= 3:
         terms.add(bname)
@@ -1629,9 +1649,8 @@ def _infer_product_shots(
         for key in ("id", "label"):
             val = str(pr.get(key) or "").strip().lower()
             for tok in re.findall(r"[a-z0-9]+", val):
-                if len(tok) >= 4 and tok not in ("front", "back", "side", "angle", "hero", "shot", "plate", "brand", "image", "photo", "pack", "woodcap", "350ml", "500ml", "750ml"):
+                if len(tok) >= 4 and tok not in generic_view_words and not unit_re.match(tok):
                     terms.add(tok)
-    terms.update({"bottle", "packshot", "product"})
 
     explicit_on: list[int] = []
     matched: list[int] = []
@@ -1640,6 +1659,10 @@ def _infer_product_shots(
             continue
         if sh.get("show_product") is True or sh.get("product_refs") or sh.get("brand_refs"):
             explicit_on.append(i)
+            continue
+        sh_cast = {str(x).strip() for x in (sh.get("cast") or sh.get("characters") or [])}
+        if product_cast_ids and (sh_cast & product_cast_ids):
+            matched.append(i)
             continue
         blob_parts = [
             str(sh.get("description") or ""),
@@ -1653,14 +1676,14 @@ def _infer_product_shots(
             " ".join(str(x) for x in (sh.get("props") or [])),
         ]
         blob = " ".join(blob_parts).lower()
-        if any(re.search(rf"\b{re.escape(t)}\b", blob) for t in terms):
+        if terms and any(re.search(rf"\b{re.escape(t)}\b", blob) for t in terms):
             matched.append(i)
 
     if explicit_on:
         return sorted(set(explicit_on + matched))
     if matched:
         return sorted(set(matched))
-    # Default for composed spots with Brand Kit product plates: hero landing shot (last shot)
+    # Default for composed spots with Brand Kit plates: hero closing shot
     return [len(raw_shots)]
 
 
@@ -2221,11 +2244,11 @@ refs: {{}}
 
 # Strictly ONE global look / lighting / color / lens source (prevents Frankenspot collages)
 look_lock:
-  style: "35mm natural daylight commercial cinematography, tactile textures, shallow depth of field"
-  lighting: "Warm directional late-afternoon key light with soft natural bounce"
-  grade: "Clean natural commercial color grade with warm highlights"
+  style: "Describe unified visual medium, film stock or rendering look, and texture"
+  lighting: "Describe consistent key light direction, contrast ratio, and atmosphere"
+  grade: "Describe cohesive color grade and tonal roll-off"
   lens: "35mm cinema prime"
-  palette: ["#1A2B1F", "#D4A843", "#F6F1E7"]
+  palette: []
 
 # Optional orthogonal craft layers:
 # pacing_ref: pace_ref
