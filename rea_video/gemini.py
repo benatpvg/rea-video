@@ -21,7 +21,7 @@ from .media import duration_s
 from .util import LOG
 
 API = "https://generativelanguage.googleapis.com"
-DEFAULT_MODEL = "gemini-3.7-flash"
+DEFAULT_MODEL = "gemini-3.8-flash"
 INLINE_MAX = 14 * 1024 * 1024  # base64 adds 33%: 14 MB raw -> ~18.7 MB body, under Gemini's 20 MB inline limit
 CLIP_FPS = ((30.0, 10.0), (120.0, 4.0))  # (clips up to s, frames a second); longer: Gemini's default (1)
 
@@ -99,9 +99,83 @@ class GeminiClient:
         except Exception as exc:  # noqa: BLE001  cleanup never masks the answer; Google drops it within 48 h
             LOG.warning("could not delete %s from Gemini (%s); it expires within 48 hours", name, str(exc)[:80])
 
+    def _uses_interactions(self) -> bool:
+        return self.model.removeprefix("models/").startswith(("gemini-4", "gemini-3.8"))
+
+    def _ask_interactions(self, prompt: str, media: list[tuple[Path, str]]) -> dict:
+        from .vlm import parse_json
+
+        content, uploaded = [], []
+        try:
+            for p, mime in media:
+                p = Path(p)
+                if mime.startswith("video/"):
+                    info = self._upload(p, mime)
+                    uploaded.append(info["name"])
+                    d = duration_s(p)
+                    if d <= 0:
+                        LOG.warning("could not read the length of %s; Gemini samples it at 1 fps", p.name)
+                    fps = next((f for lim, f in CLIP_FPS if 0 < d <= lim), 1.0)
+                    content.append({
+                        "type": "video",
+                        "uri": info["uri"],
+                        "mime_type": info.get("mimeType") or mime,
+                        "resolution": os.getenv("REA_GEMINI_RESOLUTION", "high"),
+                        "processing": {"type": "static", "fps": float(min(24.0, max(0.2, fps)))},
+                    })
+                elif mime.startswith("image/"):
+                    content.append({
+                        "type": "image",
+                        "data": base64.b64encode(p.read_bytes()).decode(),
+                        "mime_type": mime,
+                        "resolution": os.getenv("REA_GEMINI_RESOLUTION", "high"),
+                    })
+                elif mime.startswith("audio/"):
+                    content.append({
+                        "type": "audio",
+                        "data": base64.b64encode(p.read_bytes()).decode(),
+                        "mime_type": mime,
+                    })
+                else:
+                    info = self._upload(p, mime)
+                    uploaded.append(info["name"])
+                    content.append({"type": "file", "uri": info["uri"], "mime_type": info.get("mimeType") or mime})
+            content.append({"type": "text", "text": prompt + "\n\nRespond with strict raw JSON only (no markdown fences)."})
+            body = {
+                "model": self.model,
+                "store": False,
+                "input": [{"type": "user_input", "content": content}],
+                "generation_config": {
+                    "temperature": 0.2,
+                    "thinking_level": os.getenv("REA_GEMINI_THINKING", "medium"),
+                },
+            }
+            _, raw = self._call("POST", f"{API}/v1/interactions", json.dumps(body).encode(),
+                                {"Content-Type": "application/json"}, timeout=self.timeout)
+            data = json.loads(raw)
+            txt_parts = []
+            for step in (data.get("steps") or []):
+                if step.get("type") == "model_output":
+                    for c in (step.get("content") or []):
+                        if c.get("type") == "text" and c.get("text"):
+                            txt_parts.append(c["text"])
+            if not txt_parts and data.get("outputs"):
+                for o in data["outputs"]:
+                    if isinstance(o, dict) and o.get("text"):
+                        txt_parts.append(o["text"])
+            text = "".join(txt_parts)
+            if not text.strip():
+                raise GeminiError(f"no answer from /v1/interactions: {str(data)[:240]}")
+            return parse_json(text)
+        finally:
+            for name in uploaded:
+                self._delete(name)
+
     def ask_json(self, prompt: str, media: list[tuple[Path, str]], max_tokens: int = 4096) -> dict:
         """An answer cut off at maxOutputTokens (finishReason MAX_TOKENS: thinking counts against the budget) is asked
         again with double the budget, up to REA_VLM_MAX_TOKENS, reusing the uploads; a cut-off reply that parsed is kept."""
+        if self._uses_interactions():
+            return self._ask_interactions(prompt, media)
         from .vlm import TruncatedAnswer, max_tokens_ceiling, parse_json
 
         ceiling = max(max_tokens, max_tokens_ceiling())

@@ -69,8 +69,11 @@ models:
       - https://runway.com/resources/seedance-2-5-prompt-guide
     lint:
       max_cjk: 500
+      max_en_words: 1000
       forbid:
         - {re: '编辑视频|增加|加上|删除|去掉|修改|替换|改成|换成|延长|延续|续写', when: refs, level: warn, why: 带参考素材时这些词会让请求被当成编辑或续写任务：换个说法，或把 omni_reference_task_type 设成 reference}
+        - {re: '(?i)\b(?:edit\s+(?:the\s+)?video|replace\s+(?:the\s+)?video|extend\s+(?:the\s+)?video|modify\s+(?:the\s+)?video)\b', when: refs, level: warn, why: "With reference media, edit-trigger wording can route Seedance into edit/extend mode: rephrase descriptively or set omni_reference_task_type=reference"}
+        - {re: '(?i)(?<!\S)--no\s+\w+|\bnegative\s+prompt\s*:', level: error, why: "Seedance 2.5 does not support --no or 'negative prompt:' syntax: describe desired framing positively (e.g. 'No BGM, no subtitles')"}
 
   seedance-2.5-flash:
     basis: vendor
@@ -84,8 +87,11 @@ models:
       tail: {zh: ["无BGM、无配乐、无氛围铺底音，不要字幕"], en: ["No BGM, no background music, no ambient score, no subtitles"]}
     lint:
       max_cjk: 500
+      max_en_words: 1000
       forbid:
         - {re: '编辑视频|增加|加上|删除|去掉|修改|替换|改成|换成|延长|延续|续写', when: refs, level: warn, why: 带参考素材时这些词会让请求被当成编辑或续写任务：换个说法，或把 omni_reference_task_type 设成 reference}
+        - {re: '(?i)\b(?:edit\s+(?:the\s+)?video|replace\s+(?:the\s+)?video|extend\s+(?:the\s+)?video|modify\s+(?:the\s+)?video)\b', when: refs, level: warn, why: "With reference media, edit-trigger wording can route Seedance into edit/extend mode: rephrase descriptively or set omni_reference_task_type=reference"}
+        - {re: '(?i)(?<!\S)--no\s+\w+|\bnegative\s+prompt\s*:', level: error, why: "Seedance 2.5 does not support --no or 'negative prompt:' syntax: describe desired framing positively (e.g. 'No BGM, no subtitles')"}
     structure: >-
       官方只说写得简洁具体：主体、动作、运镜、画面风格，一次只写一个动作。没有单独的指南，按 Seedance 2.5 的写法（rea-video models seedance-2.5）
     frame_mode: >-

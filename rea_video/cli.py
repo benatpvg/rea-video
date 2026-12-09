@@ -762,7 +762,7 @@ def cmd_correct(args) -> int:
 def cmd_plan(args) -> int:
     """The remake part of the report, from the remake intent (remake/intent.yaml: model, generate all or only the AI
     shots, what is swapped for what). The breakdown itself is not touched."""
-    from .generation import load_intent, save_intent
+    from .generation import load_intent, save_intent, write_compiled_plan
     from .integrations.capsule_cinema import ref_clips
     from .pipeline import finalize
     from .plan import CAP, Planner, user_capabilities
@@ -774,7 +774,7 @@ def cmd_plan(args) -> int:
         intent["model"] = args.model
     if getattr(args, "mode", None):
         intent["mode"] = args.mode
-        intent["generate"] = "all" if args.mode == "ai" else ("none" if args.mode == "shoot" else "ai")
+        intent["generate"] = "all" if args.mode == "ai" else ("none" if args.mode in ("shoot", "code") else "ai")
     elif args.generate:
         intent["generate"] = args.generate
         intent["mode"] = "ai" if args.generate == "all" else "match"
@@ -827,6 +827,11 @@ def cmd_plan(args) -> int:
     intent["model"] = m["id"]
     save_intent(out, intent)
     b = read_json(out / "breakdown.json")
+    for r in b.get("shots") or []:
+        a = r.setdefault("assets", {})
+        a.setdefault("first_frame", "")
+        a.setdefault("last_frame", "")
+        a.setdefault("sheet", "")
     set_lang(b.get("lang", "zh"))
     b = finalize(b, out, engine=m["id"])
     plan = b.get("production_plan") or {}
@@ -839,12 +844,16 @@ def cmd_plan(args) -> int:
         plan = b.get("production_plan") or {}
         print(T("已按 {m} 的写法自动重写 {n} 段提示词 → {f}", "Rewrote {n} unit prompt(s) for {m} → {f}",
                 m=m["id"], n=len(rewritten), f=out / "remake" / "prompts.json"))
+    plan_file = write_compiled_plan(out, plan, breakdown=b)
     from .integrations.capsule_cinema import image_ref_frames
 
-    n = sum(len(ref_clips(b, out, u)) for u in plan.get("units") or []) + len(image_ref_frames(b, out, plan))
+    src_path = str((b.get("source") or {}).get("path") or "").strip()
+    has_source_video = bool(src_path) and Path(src_path).is_file()
+    n = (sum(len(ref_clips(b, out, u)) for u in plan.get("units") or []) + len(image_ref_frames(b, out, plan))) if has_source_video else 0
     v = m.get("verified") or {}
     print(T("复刻方案已按 {m} 重出（报告第二部分）：{p}", "Remake plan redone for {m} (part two of the report): {p}",
             m=m["id"], p=b["summary"].get("production", "")))
+    print(T("已写入可执行方案：{f}", "Compiled plan written: {f}", f=plan_file))
     if n:
         print(T("原片参考 {n} 个（已擦掉字幕）：{d}", "{n} source references (subtitles erased): {d}", n=n, d=out / "remake" / "refs"))
     print(T("模型资料：{src}，核实于 {d}", "Model facts: {src}, checked {d}", src=T("本地补充", "local addition") if m.get("local") else T("能力地图", "capability map"), d=v.get("date") or "?"))
@@ -1165,7 +1174,7 @@ def main(argv: list[str] | None = None) -> int:
     pl_ = sub.add_parser("plan", help="按用户要用的视频模型出复刻方案（报告第二部分）；拆解结果不变")
     pl_.add_argument("out_dir", help="拆解目录")
     pl_.add_argument("--model", help="模型 id 或名称，写进 remake/intent.yaml（rea-video models 列出的；没有的先查资料补进 ~/.rea-video/capabilities/models/）")
-    pl_.add_argument("--mode", choices=["match", "ai", "shoot"], help="复刻方式：match 按原片方式复刻（默认）/ ai 整条改用 AI 生成 / shoot 整条改按真机实拍规划")
+    pl_.add_argument("--mode", choices=["match", "ai", "shoot", "code"], help="复刻方式：match 按原片方式复刻（默认）/ ai 整条改用 AI 生成 / shoot 整条改按真机实拍规划 / code 纯代码渲染")
     pl_.add_argument("--strategy", choices=["auto", "edit", "remix", "keyframes", "frames", "text"], help="AI 视频生成模态：auto 按模型能力自动选（默认）/ edit 原片动作锁定增量编辑 / remix 参考视频多模态 / keyframes 多图关键帧 / frames 首尾帧图生视频 / text 纯文生视频")
     pl_.add_argument("--video-ref", choices=["auto", "none", "source", "depth", "edge"], help="原视频参考形式：auto 自动（默认）/ none 不传原视频 / source 原视频直接参考 / depth 灰度深度视频参考 / edge 结构边缘视频参考")
     pl_.add_argument("--image-ref", choices=["auto", "none", "source", "depth", "edge"], help="前置生图参考形式：auto 自动（默认）/ none 纯文生图 / source 原片首帧垫图参考 / depth 深度图参考 / edge 边缘图参考")
@@ -1191,8 +1200,25 @@ def main(argv: list[str] | None = None) -> int:
     me.add_argument("--export-labels", metavar="YAML")
     me.set_defaults(func=cmd_memory)
 
+    try:
+        from .compose import register_compose_args
+    except ModuleNotFoundError as exc:
+        if exc.name != "rea_video.compose":
+            raise
+    else:
+        register_compose_args(sub)
+
+    try:
+        from .integrations.amory_exec import register_exec_args
+    except ModuleNotFoundError as exc:
+        if exc.name != "rea_video.integrations.amory_exec":
+            raise
+    else:
+        register_exec_args(sub)
+
     for sp in sub.choices.values():  # also accept `rea-video decompose x.mp4 --env-file ...` and `<cmd> --lang en`
-        sp.add_argument("--env-file", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+        if not any("--env-file" in a.option_strings for a in sp._actions):
+            sp.add_argument("--env-file", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
         if not any("--lang" in a.option_strings for a in sp._actions):
             sp.add_argument("--lang", choices=LANGS, default=argparse.SUPPRESS, help=argparse.SUPPRESS)
 

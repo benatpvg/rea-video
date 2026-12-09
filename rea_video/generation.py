@@ -20,7 +20,9 @@ calls, swaps with nothing to show them, prompts that break the model's format.
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 from pathlib import Path
 
@@ -31,6 +33,7 @@ from . import entities, performance
 from .classify import LABEL_ZH
 from .i18n import T, join, lang, model_name, semi, shot_ids, using
 from .plan import camera_move_words, framing_words, hailuo_bracket, shot_prompts, with_acting
+from .util import _json_default
 
 REF_CLIP_S = 15.0  # one reference video: Seedance / Kling take clips up to about 15 s each
 SHORT_UNIT_S = 3.0  # a call this short on its own is unstable and wasteful
@@ -46,6 +49,8 @@ INSERT_LABELS = ("code_render", "screen_capture", "still_motion", "static_hold")
 INTENT_FILE = Path("remake") / "intent.yaml"
 REDRAWN_DIR = Path("remake") / "redrawn"
 PROMPTS_FILE = Path("remake") / "prompts.json"
+PLAN_FILE = Path("remake") / "plan.json"
+PLAN_SCHEMA_VERSION = 1
 
 STRATEGY_ZH = {
     "edit": ("原片改画（动作和运镜照原片）", "edit the source (action and camera kept)"),
@@ -54,7 +59,7 @@ STRATEGY_ZH = {
     "frames": ("首帧 / 首尾帧逐镜生成", "first / last frame, shot by shot"),
     "text": ("文生视频", "text to video"),
 }
-VALID_MODES = ("match", "ai", "shoot")
+VALID_MODES = ("match", "ai", "shoot", "code")
 VALID_STRATEGIES = ("edit", "remix", "keyframes", "frames", "text")
 VALID_VIDEO_REFS = ("auto", "none", "source", "depth", "edge")
 VALID_IMAGE_REFS = ("auto", "none", "source", "depth", "edge")
@@ -90,7 +95,7 @@ def clean_intent(d) -> dict:
         mode = "shoot"
     else:
         mode = "match"
-    gen_val = "all" if mode == "ai" else ("none" if mode == "shoot" else "ai")
+    gen_val = "all" if mode == "ai" else ("none" if mode in ("shoot", "code") else "ai")
     out: dict = {"mode": mode, "generate": gen_val, "swaps": []}
     if isinstance(d.get("model"), str) and d["model"].strip():
         out["model"] = d["model"].strip()
@@ -656,15 +661,21 @@ def _inputs(strategy: str, refs: list[dict], seg: list[dict], spec: dict, b: dic
                     "why": T("每个镜头一帧原片定构图和机位", "one source frame per shot fixes composition and camera")})
     if strategy == "frames":
         r = seg[0]
-        out.append({"kind": "first_frame", "need": "yes", "source": T("原片 `{f}`（擦掉字幕；换人、换物时先照着重画）", "source `{f}` (subtitles erased; redraw it first when people or products change)",
-                                                                       f=r["assets"]["first_frame"]),
+        assets = r.get("assets") or {}
+        first_f = assets.get("first_frame") or ""
+        out.append({"kind": "first_frame", "need": "yes",
+                    "source": (T("原片 `{f}`（擦掉字幕；换人、换物时先照着重画）", "source `{f}` (subtitles erased; redraw it first when people or products change)", f=first_f)
+                               if first_f else T("先生成本镜首帧图（`remake/redrawn/shot{i:03d}.png`）", "generate this shot's first frame first (`remake/redrawn/shot{i:03d}.png`)", i=r["index"])),
                     "why": T("锁住构图、景别和主体位置", "locks composition, size and subject position")})
         rf = r.get("features") or {}
         moves = (rf.get("camera") not in (None, "static", "unknown")
                  or rf.get("camera_traj") not in (None, "static")
                  or rf.get("motion_regime") == "articulated_action")
         if spec["last"] and (moves or r["duration"] >= 3):
-            out.append({"kind": "last_frame", "need": "opt", "source": T("原片 `{f}`，处理同首帧", "source `{f}`, treated like the first frame", f=r["assets"]["last_frame"]),
+            last_f = assets.get("last_frame") or ""
+            out.append({"kind": "last_frame", "need": "opt",
+                        "source": (T("原片 `{f}`，处理同首帧", "source `{f}`, treated like the first frame", f=last_f)
+                                   if last_f else T("可选：由首帧推导尾帧（`remake/redrawn/shot{i:03d}_last.png`）", "optional: derive end state from first frame (`remake/redrawn/shot{i:03d}_last.png`)", i=r["index"])),
                         "why": T("有运镜或动作时给终点，动作和落幅更接近原片", "with a move, pinning the end keeps action and final framing close to the source")})
     if b and spec.get("ref_audio") and (strategy != "frames" or not spec.get("exclusive")) and ((b.get("stems") or {}).get("ok")):
         vtype = (((b.get("sound_sources") or {}).get("format_context") or {}).get("video_type") or "")
@@ -824,12 +835,14 @@ def build_image_tasks(b: dict, units: list[dict], intent: dict) -> list[dict]:
         first_ref = (r.get("assets") or {}).get("first_frame") or ""
         base_p = _fallback_image_prompt(r, style_str, ar)
         if swaps:
-            method = "i2i"
-            method_zh = T("图生图（保留原片构图换主体）", "image-to-image (keep composition, swap subject)")
-            ctrl_ref = f"remake/refs/shot{idx:03d}_{img_ref}.jpg" if img_ref in ("depth", "edge") else first_ref
+            ctrl_ref = f"remake/refs/shot{idx:03d}_{img_ref}.jpg" if img_ref in ("depth", "edge") else ("" if img_ref == "none" else first_ref)
             refs_in = ([f"`{ctrl_ref}`" + (T("（结构控制图定空间构图）", " (structural control frame for spatial layout)") if img_ref in ("depth", "edge")
                                            else T("（原片首帧定构图与光影）", " (source first frame for composition and lighting)"))] if ctrl_ref else [])
             refs_in += [f"`{Path(s['image']).name}`" + (T("（{w}）", " ({w})", w=s.get("to") or T("替换主体", "replacement subject"))) for s in swaps if s.get("image")]
+            method = "i2i" if refs_in else "t2i"
+            method_zh = (T("图生图（保留原片构图换主体）", "image-to-image (keep composition, swap subject)") if ctrl_ref
+                         else T("图生图（按品牌/主体参考图生成首帧）", "image-to-image (from subject/brand reference images)") if refs_in
+                         else T("纯文生图（按替换主体描述生成）", "pure text-to-image (swapped subject by description)"))
             swap_txt = semi().join(_swap_line(s) for s in swaps)
             prompt = (f"{swap_txt}。{base_p}" if lang() == "zh" else f"{swap_txt}. {base_p}").strip(" 。.")
         elif idx in recurring_anchor:
@@ -919,16 +932,30 @@ def _apply_adapt(u: dict, adapt: list[dict], units: list[dict] | None = None) ->
 
 
 def plan_generation(b: dict, model: dict | None, intent: dict, new_scene: set[int], style, skip: set[int],
-                    notes: dict | None = None, hardcut_max_s: float = 10.0) -> dict:
+                    notes: dict | None = None, hardcut_max_s: float = 10.0, out: Path | None = None) -> dict:
     """Generation units and the facts they were planned on. `skip`: shots made another way (motion drive, a clip
     reused from another unit)."""
     spec = spec_of(model, intent=intent)
     mode = intent.get("mode") or ("ai" if intent.get("generate") == "all" else ("shoot" if intent.get("generate") == "none" else "match"))
     req_vref = intent.get("video_ref")
-    if mode == "shoot" or intent.get("generate") == "none":
+    if not req_vref:
+        src_path = str((b.get("source") or {}).get("path") or "").strip()
+        cmeta = b.get("compose_meta") or {}
+        if not src_path or (isinstance(cmeta, dict) and cmeta.get("n_refs") not in (None, 1)):
+            req_vref = "none"
+    if mode in ("shoot", "code") or intent.get("generate") == "none":
         st_empty = choose_strategy(spec, 0, intent.get("strategy"), video_ref=req_vref)
-        return {"strategy": st_empty, "video_ref": "none", "spec": spec, "labels": [], "units": [], "own_refs": [], "image_tasks": [],
-                "rules": {"max_s": spec["max"], "max_shots": spec["shots"], "mode": "shoot", "generate": "none", "video_ref": "none"}}
+        result = {"strategy": st_empty, "video_ref": "none", "spec": spec, "labels": [], "units": [], "own_refs": [], "image_tasks": [],
+                  "discontinuous_montage": False,
+                  "rules": {"max_s": spec["max"], "max_shots": spec["shots"], "mode": mode, "generate": "none", "video_ref": "none",
+                            "image_ref": intent.get("image_ref", "auto")}}
+        if out is not None:
+            prompts = load_prompts(out)
+            full_plan = {**result, "model": (model or {}).get("id"), "model_name": model_name((model or {}).get("name")), "intent": intent}
+            full_plan["checks"] = checks(full_plan, intent, prompts, notes, 0.0, root=out)
+            result["checks"] = full_plan["checks"]
+            write_compiled_plan(out, full_plan, breakdown=b, prompts=prompts)
+        return result
     labels = ALL_GEN_LABELS if (mode == "ai" or intent.get("generate") == "all") else GEN_LABELS
     own = []
     swaps = []
@@ -940,7 +967,8 @@ def plan_generation(b: dict, model: dict | None, intent: dict, new_scene: set[in
                         "what": (s["to"] or T("用户给的参考图", "the user's reference image")) + (T("（替换原片的{f}）", " (replaces the source's {f})", f=s["from"]) if s["from"] else "")})
         if s["from"] or s["to"]:
             swaps.append({"from": s["from"], "to": s["to"], "tag": tag})
-    gen_shot_ids = [r["index"] for r in b["shots"] if r["base"]["label"] in labels and r["index"] not in skip]
+    shots_list = b.get("shots") or []
+    gen_shot_ids = [r["index"] for r in shots_list if r["base"]["label"] in labels and r["index"] not in skip]
     discont = is_discontinuous_montage(b, gen_shot_ids, new_scene, own)
     strategy = choose_strategy(spec, len(own), intent.get("strategy"), video_ref=req_vref, discontinuous=discont)
     eff_vref = "none"
@@ -963,17 +991,124 @@ def plan_generation(b: dict, model: dict | None, intent: dict, new_scene: set[in
         max_s, max_shots = spec["max"], 1
     units: list[dict] = []
     new_part = part_starts(b)
-    for run in runs(b["shots"], labels, skip, joinable_inserts=strategy in ("edit", "remix", "keyframes", "text") and max_shots != 1):
+    for run in runs(shots_list, labels, skip, joinable_inserts=strategy in ("edit", "remix", "keyframes", "text") and max_shots != 1):
         for seg in pack(run, max_s, max_shots, new_scene, new_part):
             units.append(build_unit(seg, len(units) + 1, strategy, spec, own, swaps, style, model,
                                     (notes or {}).get("draft"), b=b, lint_rules=(notes or {}).get("lint"), video_ref=eff_vref))
     for u in units:
         _apply_adapt(u, intent.get("adapt") or [], units)
     img_tasks = build_image_tasks(b, units, intent)
-    return {"strategy": strategy, "video_ref": eff_vref, "spec": spec, "labels": list(labels), "units": units, "own_refs": own,
-            "image_tasks": img_tasks, "discontinuous_montage": discont,
-            "rules": {"max_s": max_s, "max_shots": max_shots, "mode": mode, "generate": intent.get("generate", "ai"),
-                      "video_ref": eff_vref, "image_ref": intent.get("image_ref", "auto")}}
+    result = {"strategy": strategy, "video_ref": eff_vref, "spec": spec, "labels": list(labels), "units": units, "own_refs": own,
+              "image_tasks": img_tasks, "discontinuous_montage": discont,
+              "rules": {"max_s": max_s, "max_shots": max_shots, "mode": mode, "generate": intent.get("generate", "ai"),
+                        "video_ref": eff_vref, "image_ref": intent.get("image_ref", "auto")}}
+    if out is not None:
+        prompts = load_prompts(out)
+        full_plan = {**result, "model": (model or {}).get("id"), "model_name": model_name((model or {}).get("name")), "intent": intent}
+        full_plan["checks"] = checks(full_plan, intent, prompts, notes, sum(u["duration"] for u in units), root=out)
+        result["checks"] = full_plan["checks"]
+        write_compiled_plan(out, full_plan, breakdown=b, prompts=prompts)
+    return result
+
+
+# ---------------------------------------------------------------- compiled plan artifact
+def prompt_sha256(text: str) -> str:
+    """SHA-256 hex digest of a normalized (stripped UTF-8) unit prompt."""
+    return hashlib.sha256(text.strip().encode("utf-8")).hexdigest()
+
+
+def prompts_map_sha256(prompts: dict[str, str]) -> str:
+    """Deterministic SHA-256 hex digest over canonical {unit_id: stripped_prompt} JSON."""
+    clean = {k: v.strip() for k, v in sorted(prompts.items()) if isinstance(k, str) and isinstance(v, str) and v.strip()}
+    raw = json.dumps(clean, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def build_compiled_plan(out: Path, plan: dict, breakdown: dict | None = None,
+                        prompts: dict[str, str] | None = None) -> dict:
+    """Build the canonical schema_version=1 remake/plan.json payload with cryptographic digests."""
+    out_resolved = Path(out).expanduser().resolve()
+    raw_prompts = load_prompts(out_resolved) if prompts is None else prompts
+    src = (breakdown or {}).get("source") or {}
+    units_in = plan.get("units") or []
+    active_prompts: dict[str, str] = {}
+    compiled_units: list[dict] = []
+    for u in units_in:
+        uid = str(u["id"])
+        final_p = str(raw_prompts.get(uid) or "").strip()
+        if final_p:
+            active_prompts[uid] = final_p
+            p_val: str | None = final_p
+            p_src = "prompts.json"
+            p_sha: str | None = prompt_sha256(final_p)
+        else:
+            p_val = None
+            p_src = "draft"
+            p_sha = None
+        compiled_units.append({
+            "id": uid,
+            "shots": list(u.get("shots") or []),
+            "start": u.get("start"),
+            "end": u.get("end"),
+            "ranges": list(u.get("ranges") or []),
+            "duration": u.get("duration"),
+            "generate_s": u.get("generate_s"),
+            "calls": int(u.get("calls") or 1),
+            "call_s": int(u.get("call_s") or 0),
+            "mode": u.get("mode"),
+            "label": u.get("label"),
+            "strategy": u.get("strategy") or plan.get("strategy"),
+            "video_ref": u.get("video_ref") or plan.get("video_ref") or "none",
+            "refs": list(u.get("refs") or []),
+            "inputs": list(u.get("inputs") or []),
+            "draft": str(u.get("draft") or ""),
+            "prompt": p_val,
+            "prompt_source": p_src,
+            "prompt_sha256": p_sha,
+        })
+    cs = list(plan.get("checks") or [])
+    checks_errors = sum(1 for c in cs if isinstance(c, dict) and c.get("level") == "error")
+    dur = src.get("duration")
+    if dur is None:
+        shots = (breakdown or {}).get("shots") or []
+        dur = (round(sum(float(r.get("duration") or 0.0) for r in shots), 3) if shots
+               else round(sum(float(u.get("duration") or 0.0) for u in units_in), 3))
+    payload: dict = {
+        "schema_version": PLAN_SCHEMA_VERSION,
+        "project_dir": str(out_resolved),
+        "model": plan.get("model"),
+        "model_name": plan.get("model_name") or plan.get("model") or "",
+        "aspect_ratio": str(src.get("aspect_ratio") or "16:9"),
+        "duration": float(dur or 0.0),
+        "strategy": plan.get("strategy"),
+        "video_ref": plan.get("video_ref") or "none",
+        "discontinuous_montage": bool(plan.get("discontinuous_montage")),
+        "rules": dict(plan.get("rules") or {}),
+        "units": compiled_units,
+        "image_tasks": list(plan.get("image_tasks") or []),
+        "checks": cs,
+        "checks_errors": checks_errors,
+        "checks_ok": checks_errors == 0,
+        "prompts_sha256": prompts_map_sha256(active_prompts),
+    }
+    # Normalize JSON types (e.g. Path/numpy scalars) before hashing so re-parsing plan.json reproduces plan_sha256 bit-for-bit.
+    payload = json.loads(json.dumps(payload, ensure_ascii=False, default=_json_default))
+    canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    payload["plan_sha256"] = hashlib.sha256(canonical).hexdigest()
+    return payload
+
+
+def write_compiled_plan(out: Path, plan: dict, breakdown: dict | None = None,
+                        prompts: dict[str, str] | None = None) -> Path:
+    """Atomically write <out>/remake/plan.json (temp file + os.replace)."""
+    out_resolved = Path(out).expanduser().resolve()
+    dst = out_resolved / PLAN_FILE
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    payload = build_compiled_plan(out_resolved, plan, breakdown=breakdown, prompts=prompts)
+    tmp = dst.with_name(f"{dst.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, dst)
+    return dst
 
 
 # ---------------------------------------------------------------- checks
@@ -983,12 +1118,17 @@ ZERO_TAG_RE = r"<IMAGE_(\d+)>"
 VIDEO_TAG_RES = (r"@视频(\d+)", r"@Video(\d+)", r"<Video (\d+)>", r"(?<![@<])视频(\d+)", r"\b[Vv]ideo (\d+)\b")
 
 
-def lint_prompt(text: str, n_images: int, n_videos: int, notes: dict | None) -> list[str]:
+_EN_WORD_RE = re.compile(r"[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*")
+_SLOWMO_DRIFT_RE = re.compile(r"\b(?:slowly|lazily|languidly|sluggishly|gently\s+drifts?)\b", re.I)
+_SLOWMO_INTENT_RE = re.compile(r"\b(?:slow[\s-]motion|slow-mo|60\s*fps|120\s*fps|high-speed|bullet\s+time)\b", re.I)
+
+
+def lint_prompt(text: str, n_images: int, n_videos: int, notes: dict | None, strategy: str | None = None) -> list[str]:
     """The errors of `lint`."""
-    return [m for lv, m in lint(text, n_images, n_videos, notes) if lv == "error"]
+    return [m for lv, m in lint(text, n_images, n_videos, notes, strategy=strategy) if lv == "error"]
 
 
-def lint(text: str, n_images: int, n_videos: int, notes: dict | None) -> list[tuple[str, str]]:
+def lint(text: str, n_images: int, n_videos: int, notes: dict | None, strategy: str | None = None) -> list[tuple[str, str]]:
     """What breaks the model's own format, as (level, message): image / video numbers past what is sent, length,
     required and forbidden parts (from the model's `lint` notes in the capability map). A forbid rule may carry
     `when: refs` (only when reference images or videos are sent) and `level: warn` (a risk, not a format error)."""
@@ -1003,6 +1143,11 @@ def lint(text: str, n_images: int, n_videos: int, notes: dict | None) -> list[tu
     if rules.get("max_cjk") and len(re.findall(r"[\u3400-\u9fff]", text)) > int(rules["max_cjk"]):
         errs.append(T("中文 {n} 字，超过这个模型的 {m} 字", "{n} Chinese characters, over this model's {m}",
                       n=len(re.findall(r"[\u3400-\u9fff]", text)), m=rules["max_cjk"]))
+    if rules.get("max_en_words"):
+        n_en = len(_EN_WORD_RE.findall(text))
+        if n_en > int(rules["max_en_words"]):
+            errs.append(T("英文 {n} 词，超过这个模型的 {m} 词", "{n} English words, over this model's {m}",
+                          n=n_en, m=rules["max_en_words"]))
     if rules.get("max_chars") and len(text) > int(rules["max_chars"]):
         errs.append(T("{n} 字符，超过这个模型的 {m}", "{n} characters, over this model's {m}", n=len(text), m=rules["max_chars"]))
     for need in rules.get("require") or []:
@@ -1016,6 +1161,14 @@ def lint(text: str, n_images: int, n_videos: int, notes: dict | None) -> list[tu
         if hit:
             msg = str(f.get("why") or f["re"]) + T("（「{w}」）", " (“{w}”)", w=hit.group(0))
             (warns if f.get("level") == "warn" else errs).append(msg)
+    if strategy == "frames":
+        drift = _SLOWMO_DRIFT_RE.search(text)
+        if drift and not _SLOWMO_INTENT_RE.search(text):
+            warns.append(T(
+                "首尾帧模式下出现易导致慢动作漂移的词（「{w}」），若非明确要拍慢动作请改成具体物理速度或动作节拍",
+                "Accidental slow-motion drift wording (“{w}”) in frames mode without explicit slow-motion intent: use concrete physical pacing or explicitly state slow-mo / 60 fps",
+                w=drift.group(0),
+            ))
     if rules.get("language") == "en":
         body = re.sub(r"<d>.*?</d>|\"[^\"]*\"", "", text, flags=re.S)  # dialogue and on-screen text keep their own language
         cjk = len(re.findall(r"[㐀-鿿]", body))
@@ -1189,7 +1342,7 @@ def checks(plan: dict, intent: dict, prompts: dict[str, str], notes: dict | None
                 if u.get("draft_format") else
                 T("{u} 还是通用草稿：按 {m} 的写法写好最终提示词，放进 remake/prompts.json", "{u} still has the generic draft: write the final prompt in {m}'s format into remake/prompts.json", u=u["id"], m=m), u["id"])
         draft_or_final = final or u.get("draft") or ""
-        for lv, e in lint(draft_or_final, n_img, n_vid, notes):
+        for lv, e in lint(draft_or_final, n_img, n_vid, notes, strategy=u.get("strategy")):
             if final or lv == "warn":  # a draft is the tool's own wording: only its risks are worth a line
                 add(lv, f"{u['id']}: {e}", u["id"])
             elif not final and ((notes or {}).get("lint") or {}).get("language") == "en" and ("英文" in e or "English" in e):
@@ -1308,7 +1461,7 @@ def rewrite_prompts(plan: dict, out: Path, client=None) -> dict[str, str]:
                 continue
             n_img = len(unit_images(u))
             n_vid = len({r["tag"] for r in u["refs"] if r["tag"].startswith("@视频") and r.get("part", 1) == 1})
-            errs = lint_prompt(cand, n_img, n_vid, notes)
+            errs = lint_prompt(cand, n_img, n_vid, notes, strategy=u.get("strategy"))
             n_sh = shots_written(cand)
             if n_sh and len(u["shots"]) > 1 and n_sh != len(u["shots"]):
                 errs.append(f"numbers {n_sh} shots, but unit {uid} has {len(u['shots'])} shots")
