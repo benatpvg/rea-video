@@ -1559,11 +1559,10 @@ Target aspect ratio: {aspect_ratio}
 
 Craft & validation rules your output MUST satisfy:
 - Output ONLY a valid JSON object: {{"image_prompts": {{"shot001": "...", ...}}}} with one string per task id.
-- Write concrete cinema photography (lens focal length, natural light direction, atmospheric depth, authentic candid human staging, tactile real-world textures).
-- NEVER write staged symmetrical stock-parade framing, cartoon heavenly spotlights/God-beams, cliché posed looks, or leftover nouns from reference videos.
-- Respect true physical scale (e.g. a 350ml bottle is compact and palm-sized, never oversized).
-- Only include a brand product or character when that shot's task actually calls for it. Never force a product into non-product opening shots.
-- Address uploaded reference images ONLY up to the exact count listed for that task (`Image 1`, `Image 2`, ...), clearly stating what each Image locks (character likeness, exact product bottle, or first-frame layout).
+- Ground every frame in the project's Global Look Lock and concrete visual craft (lens/framing, physically motivated light direction, atmospheric depth, authentic spatial staging, and tactile materials matching the target medium).
+- Preserve authentic real-world proportions and physical scale between subjects, hands, props, and environments unless the shot brief explicitly calls for stylized distortion; avoid artificial symmetry or unmotivated theatrical effects unless explicitly requested by the shot brief.
+- Never carry over unrelated objects, props, or settings from decomposed reference clips; include only the subjects, characters, and assets assigned to that shot.
+- Address uploaded reference images ONLY up to the exact count listed for that task (`Image 1`, `Image 2`, ...), clearly stating what each Image locks (character likeness, subject/asset appearance, or layout).
 - NEVER use negative-prompt syntax (`--no`, `negative prompt:`) and NEVER include on-screen subtitles/watermarks unless explicitly requested.
 
 Still tasks to compile:
