@@ -16,8 +16,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 AMORY_SCRIPTS_DIR = Path(
@@ -28,6 +31,8 @@ AMORY_SCRIPTS_DIR = Path(
 ).expanduser()
 
 DEFAULT_WATCH_MODEL = "gemini-3.8-flash"
+DEFAULT_MAX_WORKERS = max(1, min(8, int(os.environ.get("AMORY_MAX_WORKERS", "4") or "4")))
+_OUTPUT_LOCK = threading.Lock()
 
 # Keep in sync with watch.py PRICING_PER_1M:
 # Note: gemini-3.8-flash ($0.75 / $3.75 per 1M tokens) steps up on Jan 1, 2027.
@@ -69,10 +74,87 @@ def _script_path(name: str) -> Path:
     return p
 
 
-def _run_script(script_name: str, argv: list[str]) -> int:
+def _run_script(script_name: str, argv: list[str], *, capture: bool = False) -> int:
     sp = _script_path(script_name)
-    proc = subprocess.run([sys.executable, str(sp), *argv], check=False)
+    if not capture:
+        proc = subprocess.run([sys.executable, str(sp), *argv], check=False)
+        return int(proc.returncode)
+    proc = subprocess.run([sys.executable, str(sp), *argv], capture_output=True, text=True, check=False)
+    with _OUTPUT_LOCK:
+        if proc.stdout:
+            sys.stdout.write(proc.stdout)
+            sys.stdout.flush()
+        if proc.stderr:
+            sys.stderr.write(proc.stderr)
+            sys.stderr.flush()
     return int(proc.returncode)
+
+
+def _partition_unit_waves(units: list[dict], *, return_last_frame: bool = False) -> list[list[dict]]:
+    """Group units into dependency waves. Independent units share a wave and run concurrently;
+    if --return-last-frame chaining is enabled or a unit references an earlier unit's output,
+    dependent units run in strictly subsequent waves."""
+    if not units:
+        return []
+    if return_last_frame:
+        return [[u] for u in units]
+
+    id_to_pos: dict[str, int] = {}
+    for pos, u in enumerate(units):
+        uid = str(u.get("id") or "").strip()
+        if uid:
+            id_to_pos[uid.lower()] = pos
+
+    deps: list[set[int]] = [set() for _ in units]
+    for pos, u in enumerate(units):
+        parent = str(u.get("depends_on") or u.get("parent_unit") or "").strip().lower()
+        if parent and parent in id_to_pos and id_to_pos[parent] != pos:
+            deps[pos].add(id_to_pos[parent])
+        # Detect explicit cross-unit file reference (e.g. G1_last.png / G1_draft.mp4 / G1_1080p.mp4)
+        blob = json.dumps(u.get("refs") or [], ensure_ascii=False).lower()
+        for other_id, other_pos in id_to_pos.items():
+            if other_pos == pos:
+                continue
+            if re.search(rf"\b{re.escape(other_id)}_(?:last|draft|1080p|720p)\b", blob):
+                deps[pos].add(other_pos)
+
+    remaining = list(range(len(units)))
+    done: set[int] = set()
+    waves: list[list[dict]] = []
+    while remaining:
+        ready = [p for p in remaining if deps[p] <= done]
+        if not ready:
+            ready = [remaining[0]]
+        waves.append([units[p] for p in ready])
+        done.update(ready)
+        remaining = [p for p in remaining if p not in done]
+    return waves
+
+
+def _run_unit_waves(
+    waves: list[list[dict]],
+    runner,
+    *,
+    max_workers: int,
+    dry_run: bool,
+) -> int:
+    """Execute unit waves: sequential & deterministic on --dry-run, concurrent per wave otherwise."""
+    for wave in waves:
+        if dry_run or max_workers <= 1 or len(wave) <= 1:
+            for u in wave:
+                rc = int(runner(u, capture=False))
+                if rc != 0:
+                    return rc
+        else:
+            rcs: list[int] = []
+            with ThreadPoolExecutor(max_workers=min(max_workers, len(wave))) as pool:
+                futs = [pool.submit(runner, u, capture=True) for u in wave]
+                for fut in as_completed(futs):
+                    rcs.append(int(fut.result()))
+            for rc in rcs:
+                if rc != 0:
+                    return rc
+    return 0
 
 
 def _load_plan(project_dir: Path) -> dict:
@@ -379,6 +461,9 @@ def _exec_stills(proj: Path, args) -> int:
         argv += ["--size", args.size]
     if getattr(args, "overwrite", False):
         argv.append("--overwrite")
+    workers = getattr(args, "workers", None)
+    if workers is not None:
+        argv += ["--workers", str(max(1, min(8, int(workers))))]
     if getattr(args, "dry_run", False):
         argv.append("--dry-run")
     return _run_script("gen.py", argv)
@@ -393,7 +478,10 @@ def _exec_drafts(proj: Path, args) -> int:
     if getattr(args, "name", None) and (len(selected) > 1 or int(selected[0].get("calls") or 1) > 1):
         raise SystemExit("rea-video exec drafts: --name can only be used when running a single single-call unit")
 
-    for u in selected:
+    dry_run = bool(getattr(args, "dry_run", False))
+    max_workers = max(1, min(8, int(getattr(args, "workers", DEFAULT_MAX_WORKERS) or DEFAULT_MAX_WORKERS)))
+
+    def _run_unit(u: dict, *, capture: bool = False) -> int:
         uid = str(u["id"])
         calls = max(1, int(u.get("calls") or 1))
         for part in range(1, calls + 1):
@@ -405,12 +493,15 @@ def _exec_drafts(proj: Path, args) -> int:
                 argv += ["--part", str(part)]
             if getattr(args, "ratio", None):
                 argv += ["--ratio", args.ratio]
-            if getattr(args, "dry_run", False):
+            if dry_run:
                 argv.append("--dry-run")
-            rc = _run_script("gen.py", argv)
+            rc = _run_script("gen.py", argv, capture=capture) if capture else _run_script("gen.py", argv)
             if rc != 0:
                 return rc
-    return 0
+        return 0
+
+    waves = _partition_unit_waves(selected, return_last_frame=False)
+    return _run_unit_waves(waves, _run_unit, max_workers=max_workers, dry_run=dry_run)
 
 
 def _exec_promote(proj: Path, args) -> int:
@@ -427,19 +518,32 @@ def _exec_promote(proj: Path, args) -> int:
     if getattr(args, "name", None) and total_calls > 1:
         raise SystemExit("rea-video exec promote: --name can only be used when promoting a single single-call unit")
 
+    dry_run = bool(getattr(args, "dry_run", False))
+    return_last_frame = bool(getattr(args, "return_last_frame", False))
+    max_workers = max(1, min(8, int(getattr(args, "workers", DEFAULT_MAX_WORKERS) or DEFAULT_MAX_WORKERS)))
+
+    # Validate all draft task IDs upfront before launching concurrent promotions
+    resolved_tids: dict[tuple[str, int], str] = {}
     for u in selected:
         uid = str(u["id"])
         calls = max(1, int(u.get("calls") or 1))
         for part in range(1, calls + 1):
             tid = explicit_tid or find_latest_draft_task_id(proj, uid, part=part, calls=calls)
             if not tid:
-                if getattr(args, "dry_run", False):
+                if dry_run:
                     tid = f"DRY_DRAFT_{uid}" if calls <= 1 else f"DRY_DRAFT_{uid}_p{part}"
                 else:
                     raise SystemExit(
                         f"rea-video exec promote: no succeeded 480p draft task found for unit {uid} in {proj / 'takes'}.\n"
                         f"  Run `rea-video exec {proj} drafts --unit {uid}` first, or pass --from-draft TASK_ID."
                     )
+            resolved_tids[(uid, part)] = tid
+
+    def _run_unit(u: dict, *, capture: bool = False) -> int:
+        uid = str(u["id"])
+        calls = max(1, int(u.get("calls") or 1))
+        for part in range(1, calls + 1):
+            tid = resolved_tids[(uid, part)]
             argv = ["video"]
             if getattr(args, "name", None):
                 argv.append(args.name)
@@ -448,14 +552,17 @@ def _exec_promote(proj: Path, args) -> int:
                 argv += ["--part", str(part)]
             if getattr(args, "resolution", None):
                 argv += ["--resolution", args.resolution]
-            if getattr(args, "return_last_frame", False):
+            if return_last_frame:
                 argv.append("--return-last-frame")
-            if getattr(args, "dry_run", False):
+            if dry_run:
                 argv.append("--dry-run")
-            rc = _run_script("gen.py", argv)
+            rc = _run_script("gen.py", argv, capture=capture) if capture else _run_script("gen.py", argv)
             if rc != 0:
                 return rc
-    return 0
+        return 0
+
+    waves = _partition_unit_waves(selected, return_last_frame=return_last_frame)
+    return _run_unit_waves(waves, _run_unit, max_workers=max_workers, dry_run=dry_run)
 
 
 def _resolve_tiles_video(proj: Path, take: str | None, video: str | None) -> Path:
@@ -595,12 +702,14 @@ def register_exec_args(subparsers) -> argparse.ArgumentParser:
     st.add_argument("--only", default="", help="Comma-separated shots or targets (e.g. shot001,shot003)")
     st.add_argument("--size", default=None, help="Optional Seedream size override")
     st.add_argument("--overwrite", action="store_true", help="Regenerate existing redrawn stills")
+    st.add_argument("--workers", type=int, default=DEFAULT_MAX_WORKERS, help=f"Concurrent workers for independent stills (default: {DEFAULT_MAX_WORKERS})")
     st.add_argument("--dry-run", action="store_true", help="$0 dry run (zero paid API calls)")
 
     dr = ex_sub.add_parser("drafts", help="Roll 480p Seedance 2.5 Flagship drafts for compiled unit(s)")
     dr.add_argument("--unit", default=None, help="Single compiled unit ID (default: all units in plan.json)")
     dr.add_argument("--name", default=None, help="Optional take name (single unit only)")
     dr.add_argument("--ratio", default=None, help="Optional aspect ratio override")
+    dr.add_argument("--workers", type=int, default=DEFAULT_MAX_WORKERS, help=f"Concurrent workers for independent units (default: {DEFAULT_MAX_WORKERS})")
     dr.add_argument("--dry-run", action="store_true", help="$0 dry run (zero paid API calls)")
 
     pr = ex_sub.add_parser("promote", help="Promote approved 480p draft(s) to exact-seed native 1080p 10-bit Flagship")
@@ -609,6 +718,7 @@ def register_exec_args(subparsers) -> argparse.ArgumentParser:
     pr.add_argument("--resolution", choices=["1080p", "720p"], default=None, help="Default: native 1080p (720p only for --video-ref units)")
     pr.add_argument("--name", default=None, help="Optional take name (single unit only)")
     pr.add_argument("--return-last-frame", action="store_true")
+    pr.add_argument("--workers", type=int, default=DEFAULT_MAX_WORKERS, help=f"Concurrent workers for independent units (default: {DEFAULT_MAX_WORKERS})")
     pr.add_argument("--dry-run", action="store_true", help="$0 dry run (zero paid API calls)")
 
     tl = ex_sub.add_parser("tiles", help="$0 timestamped frame sheet via rea-video tiles")

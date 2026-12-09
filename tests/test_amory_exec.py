@@ -12,6 +12,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -785,6 +787,204 @@ class TestAmoryExecAndStudio(unittest.TestCase):
         self.assertEqual(p_rec.returncode, 0, p_rec.stderr)
         self.assertTrue((proj / "recipe.json").is_file())
         self.assertTrue((proj / "RECIPE.md").is_file())
+
+    def test_exec_drafts_and_promote_concurrency_and_chain_order(self):
+        units = [
+            {
+                "id": f"G{i}",
+                "shots": [i],
+                "start": float((i - 1) * 6),
+                "end": float(i * 6),
+                "ranges": [[float((i - 1) * 6), float(i * 6)]],
+                "duration": 6.0,
+                "generate_s": 6.0,
+                "calls": 1,
+                "call_s": 6,
+                "mode": "multi_shot",
+                "label": "ai_video",
+                "strategy": "keyframes",
+                "video_ref": "none",
+                "refs": [],
+                "inputs": [{"kind": "text", "need": "yes"}],
+                "draft": f"Draft G{i}",
+            }
+            for i in (1, 2, 3)
+        ]
+        prompts = {f"G{i}": f"Shot {i}: Crisp handheld tracking beat." for i in (1, 2, 3)}
+        proj = _make_compiled_project(self.tmp / "conc", units=units, prompts=prompts, duration=18.0)
+
+        # Register succeeded 480p drafts for promote
+        takes = proj / "takes"
+        takes.mkdir(exist_ok=True)
+        for i in (1, 2, 3):
+            (takes / f"G{i}_draft.json").write_text(json.dumps({
+                "name": f"G{i}_draft", "unit_id": f"G{i}", "mode": "480p-draft",
+                "status": "succeeded", "task_id": f"cgt-d-{i}", "request": {"duration": 6, "draft": True},
+            }), encoding="utf-8")
+
+        # 1. Verify _partition_unit_waves dependency wave grouping
+        chained_units = [
+            dict(units[0]),
+            dict(units[1], refs=[{"tag": "@图片1", "path": "takes/G1_last.png"}]),
+            dict(units[2]),
+        ]
+        waves = amory_exec._partition_unit_waves(chained_units, return_last_frame=False)
+        self.assertEqual([[u["id"] for u in w] for w in waves], [["G1", "G3"], ["G2"]])
+        seq_waves = amory_exec._partition_unit_waves(units, return_last_frame=True)
+        self.assertEqual([[u["id"] for u in w] for w in seq_waves], [["G1"], ["G2"], ["G3"]])
+
+        # 2. Verify live drafts run concurrently across independent units
+        lock = threading.Lock()
+        inflight = 0
+        max_inflight = 0
+        order: list[str] = []
+
+        def _fake_run(script_name: str, argv: list[str], *, capture: bool = False) -> int:
+            nonlocal inflight, max_inflight
+            uid = argv[argv.index("--unit") + 1]
+            with lock:
+                inflight += 1
+                max_inflight = max(max_inflight, inflight)
+                order.append(uid)
+            time.sleep(0.18)
+            with lock:
+                inflight -= 1
+            return 0
+
+        with mock.patch.object(amory_exec, "_run_script", side_effect=_fake_run):
+            t0 = time.monotonic()
+            rc, _ = self._invoke_exec([str(proj), "drafts", "--workers", "4"])
+            dt = time.monotonic() - t0
+        self.assertEqual(rc, 0)
+        self.assertGreaterEqual(max_inflight, 2, f"Expected concurrent drafts, max_inflight={max_inflight}")
+        self.assertLess(dt, 0.48, f"Expected parallel wall clock (<0.48s), got {dt:.2f}s")
+        self.assertEqual(set(order), {"G1", "G2", "G3"})
+
+        # 3. Verify live promote runs concurrently when independent, sequential when --return-last-frame
+        max_inflight = 0
+        order.clear()
+        with mock.patch.object(amory_exec, "_run_script", side_effect=_fake_run):
+            t0 = time.monotonic()
+            rc, _ = self._invoke_exec([str(proj), "promote", "--workers", "4"])
+            dt = time.monotonic() - t0
+        self.assertEqual(rc, 0)
+        self.assertGreaterEqual(max_inflight, 2)
+        self.assertLess(dt, 0.48)
+
+        max_inflight = 0
+        order.clear()
+        with mock.patch.object(amory_exec, "_run_script", side_effect=_fake_run):
+            rc, _ = self._invoke_exec([str(proj), "promote", "--return-last-frame", "--workers", "4"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(max_inflight, 1)
+        self.assertEqual(order, ["G1", "G2", "G3"])
+
+        # 4. Verify --dry-run stays sequential & deterministic
+        max_inflight = 0
+        order.clear()
+        with mock.patch.object(amory_exec, "_run_script", side_effect=_fake_run):
+            rc, _ = self._invoke_exec([str(proj), "drafts", "--dry-run", "--workers", "4"])
+        self.assertEqual(rc, 0)
+        self.assertEqual(max_inflight, 1)
+        self.assertEqual(order, ["G1", "G2", "G3"])
+
+    def test_stills_from_plan_waves_concurrency_and_atomic_spend(self):
+        gen = _load_script_module("amory_gen_conc_test", GEN_PY)
+        brand_plate = self.tmp / "plate.jpg"
+        brand_plate.write_bytes(b"\xff\xd8\xff\xe0PLATE")
+        tasks = [
+            {
+                "shot": 1, "role": "first_frame", "method": "t2i", "image_ref": "none",
+                "refs": [f"`{brand_plate.name}` (product)"],
+                "prompt": "Shot 1 anchor hero frame.", "target": "remake/redrawn/shot001.png",
+            },
+            {
+                "shot": 2, "role": "first_frame", "method": "t2i", "image_ref": "none",
+                "refs": [f"`{brand_plate.name}` (product)"],
+                "prompt": "Shot 2 wide grove frame.", "target": "remake/redrawn/shot002.png",
+            },
+            {
+                "shot": 4, "role": "first_frame", "method": "t2i", "image_ref": "none",
+                "refs": [f"`{brand_plate.name}` (product)"],
+                "prompt": "Shot 4 crowd ridge frame.", "target": "remake/redrawn/shot004.png",
+            },
+            {
+                "shot": 3, "role": "first_frame", "method": "i2i", "image_ref": "none",
+                "refs": ["anchor frame from shot #1 (locks farmer look)", f"`{brand_plate.name}` (product)"],
+                "prompt": "Shot 3 farmer reaction referencing shot 1 anchor.", "target": "remake/redrawn/shot003.png",
+            },
+            {
+                "shot": 1, "role": "last_frame", "method": "i2i", "image_ref": "none",
+                "refs": ["this shot's generated first frame"],
+                "prompt": "Shot 1 end state.", "target": "remake/redrawn/G1_last.png",
+            },
+        ]
+
+        waves = gen._partition_still_waves(tasks)
+        self.assertEqual(len(waves), 2)
+        self.assertEqual([t["target"] for t in waves[0]], [
+            "remake/redrawn/shot001.png",
+            "remake/redrawn/shot002.png",
+            "remake/redrawn/shot004.png",
+        ])
+        self.assertEqual([t["target"] for t in waves[1]], [
+            "remake/redrawn/shot003.png",
+            "remake/redrawn/G1_last.png",
+        ])
+
+        proj = _make_compiled_project(self.tmp / "stills_conc", image_tasks=tasks, brand_plate=brand_plate)
+        (proj / "spend.json").write_text(json.dumps({"approved_by_user": True, "cap_usd": 5.0, "spent_usd": 0.0, "entries": []}), encoding="utf-8")
+
+        signyl_dir = self.tmp / "signyl_conc"
+        signyl_dir.mkdir(exist_ok=True)
+        lock = threading.Lock()
+        inflight = 0
+        max_inflight = 0
+        seen_bodies: dict[str, dict] = {}
+
+        def _fake_ark(method, path, body=None, timeout=180):
+            nonlocal inflight, max_inflight
+            with lock:
+                inflight += 1
+                max_inflight = max(max_inflight, inflight)
+                seen_bodies[body["prompt"]] = dict(body)
+            time.sleep(0.15)
+            with lock:
+                inflight -= 1
+            return 200, {"data": [{"url": f"https://example.invalid/{hashlib.md5(body['prompt'].encode()).hexdigest()}.png"}]}
+
+        def _fake_dl(url, dst):
+            Path(dst).write_bytes(b"\x89PNG\r\n\x1a\nFAKEPNGDATA")
+            return dst, None
+
+        ns = argparse.Namespace(project_dir=str(proj), only="", size=None, overwrite=False, workers=4, dry_run=False)
+        with (
+            mock.patch.object(gen, "SIGNYL_DIR", str(signyl_dir)),
+            mock.patch.object(gen, "LEDGER_PATH", str(signyl_dir / "spend_ledger.jsonl")),
+            mock.patch.object(gen, "LOCK_PATH", str(signyl_dir / "spend.lock")),
+            mock.patch.object(gen, "INFLIGHT_DIR", str(signyl_dir / "spend_inflight")),
+            mock.patch.object(gen, "_ark_call", side_effect=_fake_ark),
+            mock.patch.object(gen.urllib.request, "urlretrieve", side_effect=_fake_dl),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            t0 = time.monotonic()
+            gen.cmd_stills_from_plan(ns)
+            dt = time.monotonic() - t0
+
+        self.assertGreaterEqual(max_inflight, 2, f"Expected concurrent Wave 1 stills, max_inflight={max_inflight}")
+        self.assertLess(dt, 0.65, f"Expected 2 parallel waves (<0.65s), got {dt:.2f}s")
+        # Wave 2 tasks MUST have wired Wave 1's generated shot001.png on disk
+        shot3_sc = json.loads((proj / "remake" / "redrawn" / "shot003.json").read_text(encoding="utf-8"))
+        self.assertTrue(any(r.endswith("shot001.png") for r in shot3_sc["refs"]), shot3_sc["refs"])
+        last1_sc = json.loads((proj / "remake" / "redrawn" / "G1_last.json").read_text(encoding="utf-8"))
+        self.assertTrue(any(r.endswith("shot001.png") for r in last1_sc["refs"]), last1_sc["refs"])
+
+        # Atomic spend integrity: 5 stills x $0.02 = $0.10, zero lost updates
+        sp = json.loads((proj / "spend.json").read_text(encoding="utf-8"))
+        self.assertAlmostEqual(sp["spent_usd"], 0.10, places=4)
+        self.assertEqual(len(sp["entries"]), 5)
+        ledger_lines = [ln for ln in (signyl_dir / "spend_ledger.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertEqual(len(ledger_lines), 5)
 
 
 if __name__ == "__main__":
