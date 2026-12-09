@@ -986,6 +986,81 @@ class TestAmoryExecAndStudio(unittest.TestCase):
         ledger_lines = [ln for ln in (signyl_dir / "spend_ledger.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
         self.assertEqual(len(ledger_lines), 5)
 
+    def test_stills_from_plan_compiled_image_prompts_seal_and_tamper(self):
+        gen = _load_script_module("amory_gen_seal_test", GEN_PY)
+        p1 = "Raw 35mm documentary still of a solitary runner pausing on a sunlit limestone ridge."
+        p2 = "Handheld close-up of dusty trail shoes on cracked pale gravel under bright noon sun."
+        tasks = [
+            {
+                "id": "shot001", "shot": 1, "role": "first_frame", "method": "t2i", "image_ref": "none",
+                "refs": [], "prompt": p1, "prompt_source": "image_prompts.json",
+                "prompt_sha256": _sha256_text(p1), "target": "remake/redrawn/shot001.png",
+            },
+            {
+                "id": "shot002", "shot": 2, "role": "first_frame", "method": "t2i", "image_ref": "none",
+                "refs": [], "prompt": p2, "prompt_source": "image_prompts.json",
+                "prompt_sha256": _sha256_text(p2), "target": "remake/redrawn/shot002.png",
+            },
+        ]
+        proj = _make_compiled_project(self.tmp / "stills_sealed", image_tasks=tasks)
+        image_prompts = {"shot001": p1, "shot002": p2}
+        (proj / "remake" / "image_prompts.json").write_text(json.dumps(image_prompts, indent=2) + "\n", encoding="utf-8")
+        plan_path = proj / "remake" / "plan.json"
+        plan = json.loads(plan_path.read_text(encoding="utf-8"))
+        plan["image_prompts_sha256"] = hashlib.sha256(
+            json.dumps(image_prompts, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        plan = _sign_plan(plan)
+        plan_path.write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
+        (proj / "spend.json").write_text(
+            json.dumps({"approved_by_user": True, "cap_usd": 5.0, "spent_usd": 0.0, "entries": []}),
+            encoding="utf-8",
+        )
+
+        signyl_dir = self.tmp / "signyl_seal"
+        signyl_dir.mkdir(exist_ok=True)
+        seen_prompts: list[str] = []
+
+        def _fake_ark(method, path, body=None, timeout=180):
+            seen_prompts.append(body["prompt"])
+            return 200, {"data": [{"url": f"https://example.invalid/{hashlib.md5(body['prompt'].encode()).hexdigest()}.png"}]}
+
+        def _fake_dl(url, dst):
+            Path(dst).write_bytes(b"\x89PNG\r\n\x1a\nFAKEPNGDATA")
+            return dst, None
+
+        # 1. Valid sealed remake/image_prompts.json must execute cleanly via compute_prompt_sha256
+        ns = argparse.Namespace(project_dir=str(proj), only="", size=None, overwrite=False, workers=2, dry_run=False)
+        with (
+            mock.patch.object(gen, "SIGNYL_DIR", str(signyl_dir)),
+            mock.patch.object(gen, "LEDGER_PATH", str(signyl_dir / "spend_ledger.jsonl")),
+            mock.patch.object(gen, "LOCK_PATH", str(signyl_dir / "spend.lock")),
+            mock.patch.object(gen, "INFLIGHT_DIR", str(signyl_dir / "spend_inflight")),
+            mock.patch.object(gen, "_ark_call", side_effect=_fake_ark),
+            mock.patch.object(gen.urllib.request, "urlretrieve", side_effect=_fake_dl),
+            contextlib.redirect_stdout(io.StringIO()),
+        ):
+            gen.cmd_stills_from_plan(ns)
+        self.assertEqual(set(seen_prompts), {p1, p2})
+        self.assertTrue((proj / "remake" / "redrawn" / "shot001.png").is_file())
+        self.assertTrue((proj / "remake" / "redrawn" / "shot002.png").is_file())
+
+        # 2. Tampering with remake/image_prompts.json after plan seal must fail closed
+        tampered = dict(image_prompts, shot001="Hand-edited off-plan prompt bypassing compiler.")
+        (proj / "remake" / "image_prompts.json").write_text(json.dumps(tampered, indent=2) + "\n", encoding="utf-8")
+        ns_over = argparse.Namespace(project_dir=str(proj), only="1", size=None, overwrite=True, workers=1, dry_run=False)
+        with (
+            mock.patch.object(gen, "SIGNYL_DIR", str(signyl_dir)),
+            mock.patch.object(gen, "LEDGER_PATH", str(signyl_dir / "spend_ledger.jsonl")),
+            mock.patch.object(gen, "LOCK_PATH", str(signyl_dir / "spend.lock")),
+            mock.patch.object(gen, "INFLIGHT_DIR", str(signyl_dir / "spend_inflight")),
+            mock.patch.object(gen, "_ark_call", side_effect=_fake_ark),
+            mock.patch.object(gen.urllib.request, "urlretrieve", side_effect=_fake_dl),
+            self.assertRaises(SystemExit) as ctx,
+        ):
+            gen.cmd_stills_from_plan(ns_over)
+        self.assertIn("STILL PROMPT TAMPER DETECTED", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
