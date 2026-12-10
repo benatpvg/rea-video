@@ -56,12 +56,13 @@ PLAN_SCHEMA_VERSION = 1
 STRATEGY_ZH = {
     "edit": ("原片改画（动作和运镜照原片）", "edit the source (action and camera kept)"),
     "remix": ("参考原片生成", "generate from the source as reference video"),
+    "assets": ("世界观资产板全能参考（不锁死单镜首帧）", "world-bible asset plates (cast/location/prop/product, no per-shot first-frame pin)"),
     "keyframes": ("关键帧参考，一次出多个镜头", "multi-shot from key frames"),
     "frames": ("首帧 / 首尾帧逐镜生成", "first / last frame, shot by shot"),
     "text": ("文生视频", "text to video"),
 }
 VALID_MODES = ("match", "ai", "shoot", "code")
-VALID_STRATEGIES = ("edit", "remix", "keyframes", "frames", "text")
+VALID_STRATEGIES = ("edit", "remix", "assets", "keyframes", "frames", "text")
 VALID_VIDEO_REFS = ("auto", "none", "source", "depth", "edge")
 VALID_IMAGE_REFS = ("auto", "none", "source", "depth", "edge")
 VIDEO_REF_ZH = {
@@ -123,6 +124,8 @@ def clean_intent(d) -> dict:
             sw_shots = sorted({int(x) for x in s["shots"] if isinstance(x, (int, float)) and int(x) > 0})
             if sw_shots:
                 sw_clean["shots"] = sw_shots
+        if isinstance(s.get("asset_kind"), str) and s["asset_kind"].strip():
+            sw_clean["asset_kind"] = s["asset_kind"].strip().lower()
         out["swaps"].append(sw_clean)
     if isinstance(d.get("adapt"), list):  # present, even empty = the source actions were checked against the new subject
         out["adapt"] = []
@@ -295,6 +298,8 @@ def choose_strategy(spec: dict, n_own: int, override: str | None = None, video_r
         return "text"
     if override == "frames" and spec["first"]:
         return "frames"
+    if override == "assets" and spec["multi_shot"] and spec["multi_ref"]:
+        return "assets"
     if vref != "none" and override == "remix" and can_remix:
         return "remix"
     if override == "keyframes" and spec["multi_shot"] and (spec["multi_ref"] or spec.get("pinned_keyframes")) and planned_images(spec) >= n_own + 1:
@@ -589,6 +594,9 @@ def _draft(strategy: str, refs: list[dict], brief: list[dict], swaps: list[dict]
             else:
                 head.append(T("{v} 是原片：照它的分镜生成，镜头数、每个镜头的时长、景别、机位、运镜、动作和剪辑节奏都跟它一致，画面内容照下面写",
                               "{v} is the source: follow its shots (count, length, size, camera, movement, action and cutting rhythm); the picture is as written below", v=vids))
+        elif strategy == "assets":
+            head.append(T("按下面的镜头顺序一次生成，镜头之间硬切；参考图仅用于锁定人物、空景场地、常驻道具与品牌产品外观，不要把参考图当成静止首帧，专注真实物理运动、运镜节奏与自然环境音效",
+                          "Generate the shots below in order in one go with crisp hard cuts; reference images lock character, empty location, recurring prop, and product appearance only (never pin a still as a frozen first frame) — drive real physical motion, camera movement, and pure diegetic sound"))
         elif strategy == "keyframes":
             head.append(T("按下面的镜头顺序一次生成，镜头之间硬切；每个镜头的构图、景别和机位参考对应的原片画面图",
                           "Generate the shots below in order in one go, hard cuts between them; each shot takes composition, size and camera from its source frame image"))
@@ -727,9 +735,30 @@ def build_unit(seg: list[dict], k: int, strategy: str, spec: dict, own: list[dic
     label = max(votes.items(), key=lambda kv: kv[1])[0]
     parts = int(-(-dur // spec["max"])) if len(seg) == 1 and dur > spec["max"] + 1e-6 else 1
     can_ref_img = (spec.get("multi_ref") or int(spec.get("images") or 0) > 0) and (strategy != "frames" or not spec["exclusive"])
-    refs = [dict(r) for r in own] if can_ref_img else []
-    kept_tags = {r["tag"] for r in refs}
-    unit_swaps = [sw if sw.get("tag") in kept_tags else {**sw, "tag": None} for sw in swaps]
+    seg_shots = {int(r["index"]) for r in seg}
+    refs = []
+    tag_remap: dict[str, str] = {}
+    if can_ref_img:
+        for r in own:
+            r_shots = r.get("shots")
+            if r_shots and not (set(r_shots) & seg_shots):
+                continue
+            new_tag = f"@图片{len(refs) + 1}"
+            if r.get("tag"):
+                tag_remap[str(r["tag"])] = new_tag
+            r_copy = {k: v for k, v in r.items() if k != "shots"}
+            r_copy["tag"] = new_tag
+            refs.append(r_copy)
+    unit_swaps = []
+    for sw in swaps:
+        sw_shots = sw.get("shots")
+        if sw_shots and not (set(sw_shots) & seg_shots):
+            continue
+        old_tag = sw.get("tag")
+        new_tag = tag_remap.get(str(old_tag)) if old_tag else None
+        sw_copy = {k: v for k, v in sw.items() if k != "shots"}
+        sw_copy["tag"] = new_tag
+        unit_swaps.append(sw_copy)
     keyframe_tag: dict[int, str] = {}
     eff_vref = "source" if strategy == "edit" else (video_ref if strategy == "remix" else "none")
     if strategy in ("remix", "edit"):
@@ -830,11 +859,164 @@ def _fallback_image_prompt(r: dict, style_str: str, aspect_ratio: str) -> str:
     return sep.join(x.rstrip("。. ") for x in bits)
 
 
+def _bible_slug(text: str, fallback: str) -> str:
+    s = re.sub(r"[^a-z0-9]+", "_", str(text or "").lower()).strip("_")
+    return s[:40] or fallback
+
+
+def _plan_world_bible_assets(b: dict, gen_shot_ids: list[int], existing_own: list[dict], out: Path | None = None) -> tuple[list[dict], list[dict]]:
+    """Derive universal shared World Bible plates (cast, empty locations, recurring props) for `strategy == 'assets'`.
+    Returns (extra_own_refs, image_tasks) while reusing any existing on-disk canonical/product plates verbatim."""
+    gen_set = set(gen_shot_ids)
+    cast = entities.cast(b)
+    look = (((b.get("compose_meta") or {}).get("layers") or {}).get("look_lock") or {})
+    style_parts = [
+        str(look.get("style") or cast.get("style") or "").strip(),
+        str(look.get("lighting") or "").strip(),
+        str(look.get("grade") or "").strip(),
+        str(look.get("lens") or "").strip(),
+    ]
+    style_str = ". ".join(p.rstrip(". ") for p in style_parts if p)
+    ar = str((b.get("source") or {}).get("aspect_ratio") or "16:9")
+    orient = {"9:16": "Vertical 9:16", "16:9": "Horizontal 16:9", "1:1": "Square 1:1",
+              "3:4": "Vertical 3:4", "4:3": "Horizontal 4:3"}.get(ar, ar)
+
+    existing_paths = {str(r.get("path") or "") for r in existing_own if r.get("path")}
+    extra_own: list[dict] = []
+    tasks: list[dict] = []
+    seen_ids: set[str] = set()
+
+    def _add_plate(plate_id: str, kind: str, role_zh: str, label: str, shots: list[int],
+                   prompt: str, ref_img: str | None = None, anchor_ref: str | None = None) -> None:
+        pid = plate_id
+        n = 2
+        while pid in seen_ids:
+            pid = f"{plate_id}_{n}"
+            n += 1
+        seen_ids.add(pid)
+        rel_target = f"remake/assets/{pid}.png"
+        use_path = str(Path(ref_img).expanduser().resolve()) if (ref_img and Path(ref_img).expanduser().is_file()) else rel_target
+        if use_path not in existing_paths:
+            existing_paths.add(use_path)
+            entry: dict = {
+                "tag": f"@图片{len(existing_own) + len(extra_own) + 1}",
+                "user": True,
+                "asset_kind": kind,
+                "path": use_path,
+                "what": label,
+            }
+            if shots:
+                entry["shots"] = sorted(shots)
+            extra_own.append(entry)
+        # Only schedule Seedream generation if no canonical reference file already exists on disk
+        if not (ref_img and Path(ref_img).expanduser().is_file()):
+            refs_in: list[str] = []
+            if anchor_ref:
+                refs_in.append(f"`{anchor_ref}` (primary location plate: locks sun direction, material texture, palette, and film grain)")
+            tasks.append({
+                "id": pid,
+                "shot": shots[0] if shots else (gen_shot_ids[0] if gen_shot_ids else 1),
+                "shots": sorted(shots) if shots else list(gen_shot_ids),
+                "role": f"{kind}_plate",
+                "role_zh": role_zh,
+                "method": "i2i" if refs_in else "t2i",
+                "method_zh": "image-to-image (sun/world-locked to primary location plate)" if refs_in else "text-to-image (World Bible plate)",
+                "image_ref": "none",
+                "refs": refs_in,
+                "product_refs": [],
+                "prompt": prompt,
+                "source_frame": "",
+                "target": rel_target,
+            })
+
+    # 1. Cast plates (named non-group, non-product characters)
+    for idx, ch in enumerate(cast.get("characters") or [], 1):
+        if not isinstance(ch, dict):
+            continue
+        ckind = str(ch.get("kind") or "person").strip().lower()
+        if ckind in ("group", "crowd", "product"):
+            continue
+        c_shots = [int(i) for i in (ch.get("shots") or []) if int(i) in gen_set] or list(gen_shot_ids)
+        cname = str(ch.get("name") or ch.get("id") or f"character_{idx}").strip()
+        look_txt = str(ch.get("look") or "").strip()
+        pid = f"cast_{_bible_slug(ch.get('id') or cname, f'char{idx}')}"
+        p_txt = (
+            f"{orient}. Clean natural 3/4 character reference portrait of {cname}: {look_txt}. "
+            f"Unposed documentary realism, neutral relaxed expression, clear wardrobe and likeness, zero text. {style_str}"
+        ).strip()
+        _add_plate(pid, "cast", T("角色资产板", "cast plate"), f"{cname} (cast plate)", c_shots, p_txt,
+                   ref_img=ch.get("ref_image"))
+
+    # 2. Empty Location plates (secondary angles lock sun/stone/grain to primary location via I2I)
+    scenes = [sc for sc in (cast.get("scenes") or []) if isinstance(sc, dict)]
+    primary_loc_target: str | None = None
+    if scenes:
+        for idx, sc in enumerate(scenes, 1):
+            s_shots = [int(i) for i in (sc.get("shots") or []) if int(i) in gen_set] or list(gen_shot_ids)
+            sid = str(sc.get("id") or f"scene{idx}").strip()
+            where = str(sc.get("where") or "").strip()
+            when = str(sc.get("when") or "").strip()
+            slook = str(sc.get("look") or "").strip()
+            pid = f"loc_{_bible_slug(sid, f'loc{idx}')}"
+            anchor = primary_loc_target if (idx > 1 and primary_loc_target) else None
+            prefix = (
+                "Reference Image 1 strictly for the exact sun direction, lighting quality, architectural/natural material textures, "
+                "color palette, and film grain. "
+            ) if anchor else ""
+            p_txt = (
+                f"{prefix}{orient}. Completely empty location reference plate — zero people, zero crowds, zero products, zero text. "
+                f"{where}. Time/light: {when}. {slook}. {style_str}"
+            ).strip()
+            _add_plate(pid, "location", T("空景场地资产板", "empty location plate"),
+                       f"{sid} (empty location plate)", s_shots, p_txt,
+                       ref_img=sc.get("ref_image"), anchor_ref=anchor)
+            if primary_loc_target is None:
+                primary_loc_target = f"remake/assets/{pid}.png"
+    elif gen_shot_ids:
+        pid = "loc_primary"
+        p_txt = (
+            f"{orient}. Completely empty establishing location reference plate — zero people, zero crowds, zero products, zero text. "
+            f"{style_str or 'Cohesive natural 35mm cinema environment matching the story world.'}"
+        ).strip()
+        _add_plate(pid, "location", T("空景场地资产板", "empty location plate"),
+                   "primary location (empty location plate)", list(gen_shot_ids), p_txt)
+
+    # 3. Recurring cross-unit Props (appearing in >=2 shots or explicitly flagged bible: true)
+    for idx, pr in enumerate(cast.get("props") or [], 1):
+        if not isinstance(pr, dict):
+            continue
+        p_shots = [int(i) for i in (pr.get("shots") or []) if int(i) in gen_set]
+        if len(p_shots) < 2 and not pr.get("bible"):
+            continue
+        ref_img = pr.get("ref_image")
+        if ref_img and str(Path(ref_img).expanduser().resolve()) in existing_paths:
+            continue
+        pname = str(pr.get("name") or pr.get("id") or f"prop_{idx}").strip()
+        plook = str(pr.get("look") or "").strip()
+        pid = f"prop_{_bible_slug(pr.get('id') or pname, f'prop{idx}')}"
+        p_txt = (
+            f"{orient}. Clean physical prop reference plate of {pname}: {plook}. "
+            f"Authentic natural materials and true real-world scale in natural light, zero text. {style_str}"
+        ).strip()
+        _add_plate(pid, "prop", T("常驻道具资产板", "recurring prop plate"),
+                   f"{pname} (recurring prop plate)", p_shots or list(gen_shot_ids), p_txt, ref_img=ref_img)
+
+    return extra_own, tasks
+
+
 def build_image_tasks(b: dict, units: list[dict], intent: dict) -> list[dict]:
-    """Plan upstream still-image generation (Text-to-Image vs Image-to-Image) with shot-scoped swaps and composable character anchors."""
+    """Plan upstream still-image generation (World Bible plates for `assets`, or per-shot frames for `keyframes`/`frames`)."""
     gen_ids = list(dict.fromkeys(s for u in units for s in u.get("shots") or []))
     if not gen_ids or all(u.get("strategy") == "text" for u in units):
         return []
+    if units and all(u.get("strategy") == "assets" for u in units):
+        existing_own = [
+            {"path": str(Path(s["image"]).expanduser().resolve())}
+            for s in (intent.get("swaps") or [])
+            if isinstance(s, dict) and s.get("image") and Path(str(s["image"])).expanduser().is_file()
+        ]
+        _, bible_tasks = _plan_world_bible_assets(b, gen_ids, existing_own)
+        return bible_tasks
     rec_by_idx = {r["index"]: r for r in b.get("shots") or []}
     cast = entities.cast(b)
     style_str = str(cast.get("style") or "").strip()
@@ -1003,16 +1185,31 @@ def plan_generation(b: dict, model: dict | None, intent: dict, new_scene: set[in
     swaps = []
     for s in intent.get("swaps") or []:
         tag = None
+        sw_shots = s.get("shots") if isinstance(s.get("shots"), list) else None
         if s.get("image"):
             tag = f"@图片{len(own) + 1}"
-            own.append({"tag": tag, "user": True, "path": s["image"],
-                        "what": (s["to"] or T("用户给的参考图", "the user's reference image")) + (T("（替换原片的{f}）", " (replaces the source's {f})", f=s["from"]) if s["from"] else "")})
+            own_entry: dict = {
+                "tag": tag, "user": True, "path": s["image"],
+                "what": (s["to"] or T("用户给的参考图", "the user's reference image")) + (T("（替换原片的{f}）", " (replaces the source's {f})", f=s["from"]) if s["from"] else ""),
+            }
+            if sw_shots:
+                own_entry["shots"] = list(sw_shots)
+            if s.get("asset_kind"):
+                own_entry["asset_kind"] = s["asset_kind"]
+            own.append(own_entry)
         if s["from"] or s["to"]:
-            swaps.append({"from": s["from"], "to": s["to"], "tag": tag})
+            sw_item: dict = {"from": s["from"], "to": s["to"], "tag": tag}
+            if sw_shots:
+                sw_item["shots"] = list(sw_shots)
+            swaps.append(sw_item)
     shots_list = b.get("shots") or []
     gen_shot_ids = [r["index"] for r in shots_list if r["base"]["label"] in labels and r["index"] not in skip]
     discont = is_discontinuous_montage(b, gen_shot_ids, new_scene, own)
     strategy = choose_strategy(spec, len(own), intent.get("strategy"), video_ref=req_vref, discontinuous=discont)
+    bible_tasks: list[dict] | None = None
+    if strategy == "assets" and gen_shot_ids:
+        extra_own, bible_tasks = _plan_world_bible_assets(b, gen_shot_ids, own, out=out)
+        own = extra_own + own
     eff_vref = "none"
     if strategy == "edit":
         eff_vref = "source"
@@ -1021,6 +1218,9 @@ def plan_generation(b: dict, model: dict | None, intent: dict, new_scene: set[in
     cap_hardcut = spec.get("max_hardcut_s") or hardcut_max_s
     if strategy in ("remix", "edit"):
         max_s, max_shots = min(spec["max"], spec["ref_total"]), (spec["shots"] if (spec["multi_shot"] or strategy == "edit") else 1)
+    elif strategy == "assets":
+        max_s = min(spec["max"], cap_hardcut)
+        max_shots = spec["shots"]
     elif strategy == "keyframes":
         # a swapped-in subject with no image is held only by its description: every extra call is another chance for it
         # to come out different, so keep calls whole and let some shots go without a source frame; otherwise apply S06
@@ -1033,13 +1233,13 @@ def plan_generation(b: dict, model: dict | None, intent: dict, new_scene: set[in
         max_s, max_shots = spec["max"], 1
     units: list[dict] = []
     new_part = part_starts(b)
-    for run in runs(shots_list, labels, skip, joinable_inserts=strategy in ("edit", "remix", "keyframes", "text") and max_shots != 1):
+    for run in runs(shots_list, labels, skip, joinable_inserts=strategy in ("edit", "remix", "assets", "keyframes", "text") and max_shots != 1):
         for seg in pack(run, max_s, max_shots, new_scene, new_part):
             units.append(build_unit(seg, len(units) + 1, strategy, spec, own, swaps, style, model,
                                     (notes or {}).get("draft"), b=b, lint_rules=(notes or {}).get("lint"), video_ref=eff_vref))
     for u in units:
         _apply_adapt(u, intent.get("adapt") or [], units)
-    img_tasks = build_image_tasks(b, units, intent)
+    img_tasks = bible_tasks if bible_tasks is not None else build_image_tasks(b, units, intent)
     result = {"strategy": strategy, "video_ref": eff_vref, "spec": spec, "labels": list(labels), "units": units, "own_refs": own,
               "image_tasks": img_tasks, "discontinuous_montage": discont,
               "rules": {"max_s": max_s, "max_shots": max_shots, "mode": mode, "generate": intent.get("generate", "ai"),
@@ -1189,6 +1389,9 @@ VIDEO_TAG_RES = (r"@视频(\d+)", r"@Video(\d+)", r"<Video (\d+)>", r"(?<![@<])�
 _EN_WORD_RE = re.compile(r"[A-Za-z0-9]+(?:['’-][A-Za-z0-9]+)*")
 _SLOWMO_DRIFT_RE = re.compile(r"\b(?:slowly|lazily|languidly|sluggishly|gently\s+drifts?)\b", re.I)
 _SLOWMO_INTENT_RE = re.compile(r"\b(?:slow[\s-]motion|slow-mo|60\s*fps|120\s*fps|high-speed|bullet\s+time)\b", re.I)
+_FIRST_FRAME_PIN_RE = re.compile(r"(?i)\buse\s+@?(?:image|picture)\s*\d+\s+as\s+(?:the\s+)?first\s+frame\b|\bas\s+the\s+first\s+frame\b|作为首帧|为首帧")
+_BGM_FORBID_RE = re.compile(r"(?i)\b(?:no\s+(?:bgm|background\s+music|ambient\s+score|musical?\s+score|score)|zero\s+(?:bgm|background\s+music|score))\b|无\s*bgm|无配乐")
+_BGM_REQUEST_RE = re.compile(r"(?i)(?<!no\s)(?<!zero\s)(?<!without\s)\b(?:background\s+music|ambient\s+score|acoustic\s+guitar|nylon-string\s+music|orchestral\s+score|synth\s+score|cello\s+drone|soundtrack\s+swells?|melodic\s+score)\b")
 
 
 def lint_prompt(text: str, n_images: int, n_videos: int, notes: dict | None, strategy: str | None = None) -> list[str]:
@@ -1229,6 +1432,24 @@ def lint(text: str, n_images: int, n_videos: int, notes: dict | None, strategy: 
         if hit:
             msg = str(f.get("why") or f["re"]) + T("（「{w}」）", " (“{w}”)", w=hit.group(0))
             (warns if f.get("level") == "warn" else errs).append(msg)
+    if strategy == "assets":
+        pin = _FIRST_FRAME_PIN_RE.search(text)
+        if pin:
+            errs.append(T(
+                "世界观资产板模式（assets）禁止把静态参考图锁成首帧（「{w}」）：@Image 仅用于定义人物、空景、道具或产品外观，不要锁首帧以免画面冻结",
+                "World-Bible Asset-Plate mode (`assets`) forbids pinning a reference still as first frame (“{w}”): define @Image strictly as cast/location/prop/product appearance so motion stays alive",
+                w=pin.group(0),
+            ))
+    if _BGM_FORBID_RE.search(text):
+        # Strip explicit negative clauses ("no background music", "zero ambient score") before checking for contradictory music requests
+        scrubbed = re.sub(r"(?i)\b(?:no|zero|without)\s+(?:bgm|background\s+music|ambient\s+score|musical?\s+score|score|melody|soundtrack)\b", "", text)
+        bgm_hit = _BGM_REQUEST_RE.search(scrubbed)
+        if bgm_hit:
+            errs.append(T(
+                "音频提示词自相矛盾：同时写了禁止 BGM/配乐 又要求生成音乐（「{w}」）；请删除音乐词，只保留纯环境音与动作音效",
+                "Contradictory audio prompt: forbids BGM/score while requesting music (“{w}”); remove music/melody phrasing and keep pure diegetic foley/ambience only",
+                w=bgm_hit.group(0),
+            ))
     if strategy == "frames":
         drift = _SLOWMO_DRIFT_RE.search(text)
         if drift and not _SLOWMO_INTENT_RE.search(text):
@@ -1497,7 +1718,8 @@ def rewrite_prompts(plan: dict, out: Path, client=None) -> dict[str, str]:
         "edit": "IMPORTANT (Motion-Preserving Video Edit mode): The uploaded base video ALREADY defines every shot cut, 3D camera trajectory, subject orientation, pose progression and timing. Keep the prompt concise and delta-only: state ONLY what visual attributes/subjects differ and explicitly lock all camera moves, poses, cuts and timing to the base video without writing a verbose re-staging screenplay.",
         "frames": "IMPORTANT (First/Last-Frame I2V mode): The input image ALREADY fixes subject appearance, clothing, background, lighting and framing. Write ONLY the motion progression, end state and camera movement; delete static scene/appearance descriptions.",
         "remix": "IMPORTANT (Reference-video Remix mode): The reference video carries shot cuts, camera movement and pacing. Assign roles to uploaded assets clearly and describe what happens in each shot with the swapped subjects/props.",
-        "keyframes": "IMPORTANT (Multi-shot Keyframe Reference mode): Each framed shot gets a source composition image; swapped subjects have their own reference images. State each image's role clearly and write shots in order.",
+        "assets": "IMPORTANT (World-Bible Asset-Plate mode — Seedance 2.5 sd25-pe native multi-reference): Uploaded images are reusable World Bible plates (cast portraits, EMPTY location plates, recurring props, or canonical products) — NEVER write 'Use @ImageN as the first frame' or pin any still as a frozen opening tableau. Use sd25-pe's 4-block structure (【Generation Goal】, 【Reference Asset Roles】, 【Event Script】 with explicit Shot 1 (0-Xs): / Shot 2 (X-Ys): timing and <SFX: ...> pure diegetic sound, 【Maintain Consistency】). Drive authentic forward camera velocity, physical gravity, and lively natural human motion. NEVER contradict 'No BGM' with background music, guitar, or score cues.",
+        "keyframes": "IMPORTANT (Multi-shot Keyframe Reference mode): Each framed shot gets a source composition image; swapped subjects have their own reference images. State each image's role briefly, then write ONLY the motion progression, camera movement, physical action, and end state — do NOT repeat 200 words of static costume/background details already locked in the keyframe.",
         "text": "Text-to-video mode: Describe subject, action progression, end state, environment, camera movement and lighting clearly.",
     }.get(st, "")
     guide_keys = ("structure", "language", "length", "multi_shot", "references", "dialogue", "negatives", "camera", "frame_mode", "pitfalls", "lint")
@@ -1560,9 +1782,12 @@ Target aspect ratio: {aspect_ratio}
 Craft & validation rules your output MUST satisfy:
 - Output ONLY a valid JSON object: {{"image_prompts": {{"shot001": "...", ...}}}} with one string per task id.
 - Ground every frame in the project's Global Look Lock and concrete visual craft (lens/framing, physically motivated light direction, atmospheric depth, authentic spatial staging, and tactile materials matching the target medium).
+- For `location_plate` tasks: render a COMPLETELY EMPTY environment (zero people, zero crowds, zero products) locked to the exact sun direction, materials, palette, and film stock of the world; secondary location angles MUST inherit sun angle, texture, and grain from Image 1.
+- For `cast_plate` / `prop_plate` tasks: render a clean, unposed documentary character portrait or isolated physical prop in matching natural light.
+- For `first_frame` / `last_frame` tasks: pick an open pre-action pose with clear room to move — NEVER freeze a subject at mid-action apex or post-action end state.
 - Preserve authentic real-world proportions and physical scale between subjects, hands, props, and environments unless the shot brief explicitly calls for stylized distortion; avoid artificial symmetry or unmotivated theatrical effects unless explicitly requested by the shot brief.
-- Never carry over unrelated objects, props, or settings from decomposed reference clips; include only the subjects, characters, and assets assigned to that shot.
-- Address uploaded reference images ONLY up to the exact count listed for that task (`Image 1`, `Image 2`, ...), clearly stating what each Image locks (character likeness, subject/asset appearance, or layout).
+- Never carry over unrelated objects, props, or settings from decomposed reference clips; include only the subjects, characters, and assets assigned to that task.
+- Address uploaded reference images ONLY up to the exact count listed for that task (`Image 1`, `Image 2`, ...), clearly stating what each Image locks (character likeness, subject/asset appearance, or lighting/world continuity).
 - NEVER use negative-prompt syntax (`--no`, `negative prompt:`) and NEVER include on-screen subtitles/watermarks unless explicitly requested.
 
 Still tasks to compile:
@@ -1685,6 +1910,9 @@ def image_tasks_md(tasks: list[dict], strategy: str) -> list[str]:
         return []
     note = (T("先按下表做好每个镜头的画面，再拿去图生视频。", "Make each shot's frame below first, then run image-to-video from it.")
             if strategy == "frames" else
+            T("先按世界观资产表生成共用角色板、空景场地板与常驻道具板（不锁单镜首帧）：",
+              "Generate the shared World Bible plates below first (cast, empty locations, and recurring props — never frozen per-shot first frames):")
+            if strategy == "assets" else
             T("要换人、换物或改成逐镜图生视频时，按下表准备每个镜头的首帧图：",
               "When swapping people or products, or switching to shot-by-shot image-to-video, prepare each shot's first frame as below:"))
     L = ["", "<details><summary>" + T("先做的图（{n} 张）", "Frames to make first ({n})", n=len(tasks)) + "</summary>", "",
@@ -1723,6 +1951,8 @@ def report_md(plan: dict, prompts: dict[str, str]) -> list[str]:
     how = {"edit": T("擦掉字幕的原片当底片，提示词只写要改的地方，切镜、运镜和动作都照原片",
                      "the subtitle-erased source is the base video; the prompt states only what changes, cuts, camera and action stay as in the source"),
            "remix": remix_how,
+           "assets": T("世界观资产板全能参考：只生成少量共用的角色/空景/道具/产品资产板，按单元按需传入（不锁死单镜首帧），由视频模型自由发挥真实运动与运镜",
+                       "world-bible asset plates (shared cast, empty locations, recurring props, and scoped products — never frozen per-shot first frames), freeing the video model for authentic kinetic motion at native 1080p"),
            "keyframes": (T("这个模型也能吃参考视频，这里用多张关键帧图：", "the model also takes reference video, but key frames are used here: ")
                          if spec.get("ref_video") else T("这个模型不吃参考视频，", "the model takes no reference video: "))
                         + T("每个镜头给一张关键帧图定构图和外观，换进去的东西各给参考图",

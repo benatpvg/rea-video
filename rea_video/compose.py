@@ -1310,25 +1310,58 @@ def _compile_cast(
         sc["shots"] = sorted(set(sc["shots"]))
 
     props: list[dict[str, Any]] = []
-    seen_props: set[str] = set()
+    prop_by_key: dict[str, dict[str, Any]] = {}
     for p in props_in:
         if isinstance(p, str) and p.strip():
-            props.append({"name": p.strip(), "note": "", "shots": []})
-            seen_props.add(p.strip().lower())
+            nm = p.strip()
+            rec = {"name": nm, "note": "", "shots": []}
+            props.append(rec)
+            prop_by_key[nm.lower()] = rec
         elif isinstance(p, dict) and str(p.get("name") or "").strip():
             nm = str(p["name"]).strip()
-            props.append({
+            rec = {
                 "name": nm,
                 "note": str(p.get("note") or "").strip(),
                 "shots": sorted({int(x) for x in (p.get("shots") or []) if isinstance(x, (int, float)) and int(x) > 0}),
-            })
-            seen_props.add(nm.lower())
+            }
+            if p.get("bible"):
+                rec["bible"] = True
+            if p.get("ref_image"):
+                rec["ref_image"] = str(p["ref_image"])
+            props.append(rec)
+            prop_by_key[nm.lower()] = rec
+
+    # Aggregate per-shot `props:` declarations so recurring cross-unit props carry exact shot lists
+    for idx, sh in enumerate(shots_raw, 1):
+        raw_p = sh.get("props") or []
+        if isinstance(raw_p, str):
+            raw_p = [raw_p]
+        for tok in raw_p:
+            nm = str(tok).strip()
+            if not nm:
+                continue
+            key = nm.lower()
+            target_p = prop_by_key.get(key)
+            if target_p is None:
+                target_p = {"name": nm, "note": "", "shots": []}
+                props.append(target_p)
+                prop_by_key[key] = target_p
+            if idx not in target_p["shots"]:
+                target_p["shots"].append(idx)
+    for pr_rec in props:
+        pr_rec["shots"] = sorted(set(pr_rec["shots"]))
 
     for pr in brand_kit.get("product_refs") or []:
         lbl = str(pr.get("label") or pr.get("id") or "").strip()
-        if lbl and lbl.lower() not in seen_props:
-            props.append({"name": lbl, "note": f"Brand Kit ref: {Path(pr['path']).name}", "shots": []})
-            seen_props.add(lbl.lower())
+        if lbl and lbl.lower() not in prop_by_key:
+            rec = {
+                "name": lbl,
+                "note": f"Brand Kit ref: {Path(pr['path']).name}",
+                "shots": [],
+                "ref_image": str(pr["path"]),
+            }
+            props.append(rec)
+            prop_by_key[lbl.lower()] = rec
 
     return {
         "characters": characters,
@@ -1768,10 +1801,28 @@ def _build_intent(
                 "from": str(pr.get("swap_from") or ("" if is_composed_original else "generic product")).strip(),
                 "to": str(pr.get("label") or pr.get("id") or "brand product").strip(),
                 "image": p_str,
+                "asset_kind": str(pr.get("role") or "product").strip().lower(),
             }
             if pr_shots:
                 sw_entry["shots"] = sorted({int(x) for x in pr_shots if isinstance(x, (int, float)) and int(x) > 0})
             swaps.append(sw_entry)
+
+    own_entries: list[dict[str, Any]] = []
+    if compose_mode in ("ai", "match"):
+        for item in spec.get("own") or []:
+            if not isinstance(item, dict) or not item.get("path"):
+                continue
+            oe: dict[str, Any] = {
+                "path": str(_resolve_path(item["path"])),
+                "what": str(item.get("what") or item.get("label") or Path(str(item["path"])).stem).strip(),
+            }
+            if item.get("asset_kind") or item.get("role"):
+                oe["asset_kind"] = str(item.get("asset_kind") or item.get("role")).strip().lower()
+            if isinstance(item.get("shots"), list):
+                o_shots = sorted({int(x) for x in item["shots"] if isinstance(x, (int, float)) and int(x) > 0})
+                if o_shots:
+                    oe["shots"] = o_shots
+            own_entries.append(oe)
 
     intent: dict[str, Any] = {
         "model": model,
@@ -1779,8 +1830,14 @@ def _build_intent(
         "generate": gen_val,
         "swaps": swaps,
     }
+    if own_entries:
+        intent["own"] = own_entries
     if req_strat not in ("", "auto"):
         intent["strategy"] = req_strat
+    elif compose_mode in ("ai", "match") and is_composed_original:
+        # Original (N=0) and multi-ref (N>1) compositions default to World-Bible Asset-Plate mode
+        # (shared cast/empty-location/prop/product plates, zero per-shot first-frame still pinning, native 1080p).
+        intent["strategy"] = "assets"
     if eff_vref != "auto":
         intent["video_ref"] = eff_vref
     if eff_iref != "auto":

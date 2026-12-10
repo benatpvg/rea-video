@@ -120,7 +120,7 @@ class GeminiClient:
                         "type": "video",
                         "uri": info["uri"],
                         "mime_type": info.get("mimeType") or mime,
-                        "resolution": os.getenv("REA_GEMINI_RESOLUTION", "high"),
+                        "resolution": os.getenv("REA_GEMINI_RESOLUTION", "medium"),
                         "processing": {"type": "static", "fps": float(min(24.0, max(0.2, fps)))},
                     })
                 elif mime.startswith("image/"):
@@ -128,7 +128,7 @@ class GeminiClient:
                         "type": "image",
                         "data": base64.b64encode(p.read_bytes()).decode(),
                         "mime_type": mime,
-                        "resolution": os.getenv("REA_GEMINI_RESOLUTION", "high"),
+                        "resolution": os.getenv("REA_GEMINI_RESOLUTION", "medium"),
                     })
                 elif mime.startswith("audio/"):
                     content.append({

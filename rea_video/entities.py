@@ -42,17 +42,28 @@ def clean_cast(raw) -> dict:
         if not isinstance(c, dict) or not (_s(c, "name") or _s(c, "look")):
             continue
         kind = c.get("kind") if c.get("kind") in _KINDS else "other"
-        chars.append({"id": _s(c, "id", 8) or chr(ord("A") + len(chars)), "name": _s(c, "name", 40), "kind": kind,
-                      "look": _s(c, "look", 300), "role": _s(c, "role", 80), "voice": _s(c, "voice", 80), "shots": _shots(c.get("shots"))})
+        c_rec = {"id": _s(c, "id", 8) or chr(ord("A") + len(chars)), "name": _s(c, "name", 40), "kind": kind,
+                 "look": _s(c, "look", 300), "role": _s(c, "role", 80), "voice": _s(c, "voice", 80), "shots": _shots(c.get("shots"))}
+        if _s(c, "ref_image", 400):
+            c_rec["ref_image"] = _s(c, "ref_image", 400)
+        chars.append(c_rec)
     for sc in raw.get("scenes") or []:
         if not isinstance(sc, dict) or not (_s(sc, "where") or _s(sc, "look")):
             continue
-        scenes.append({"id": _s(sc, "id", 8) or f"S{len(scenes) + 1}", "where": _s(sc, "where", 80), "when": _s(sc, "when", 40),
-                       "look": _s(sc, "look", 200), "shots": _shots(sc.get("shots"))})
+        sc_rec = {"id": _s(sc, "id", 8) or f"S{len(scenes) + 1}", "where": _s(sc, "where", 80), "when": _s(sc, "when", 40),
+                  "look": _s(sc, "look", 200), "shots": _shots(sc.get("shots"))}
+        if _s(sc, "ref_image", 400):
+            sc_rec["ref_image"] = _s(sc, "ref_image", 400)
+        scenes.append(sc_rec)
     for p in raw.get("props") or []:
         if not isinstance(p, dict) or not _s(p, "name"):
             continue
-        props.append({"name": _s(p, "name", 60), "note": _s(p, "note", 160), "shots": _shots(p.get("shots"))})
+        p_rec = {"name": _s(p, "name", 60), "note": _s(p, "note", 160), "shots": _shots(p.get("shots"))}
+        if p.get("bible"):
+            p_rec["bible"] = True
+        if _s(p, "ref_image", 400):
+            p_rec["ref_image"] = _s(p, "ref_image", 400)
+        props.append(p_rec)
     out = {"characters": chars[:_MAX], "scenes": scenes[:_MAX], "props": props[:_MAX * 2], "style": _s(raw, "style", 200)}
     return out if (chars or scenes or props or out["style"]) else {}
 

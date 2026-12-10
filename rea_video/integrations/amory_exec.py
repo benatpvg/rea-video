@@ -17,9 +17,11 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
@@ -31,8 +33,10 @@ AMORY_SCRIPTS_DIR = Path(
 ).expanduser()
 
 DEFAULT_WATCH_MODEL = "gemini-3.8-flash"
+DEFAULT_JUDGE_MODEL = "gemini-4-hydrogen"
 DEFAULT_MAX_WORKERS = max(1, min(8, int(os.environ.get("AMORY_MAX_WORKERS", "4") or "4")))
 _OUTPUT_LOCK = threading.Lock()
+_TAKE_LABELS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
 # Keep in sync with watch.py PRICING_PER_1M:
 # Note: gemini-3.8-flash ($0.75 / $3.75 per 1M tokens) steps up on Jan 1, 2027.
@@ -302,6 +306,8 @@ def compute_plan_cost(
     total_upscale_usd = round(total_upscale_usd, 4)
     clean_total = round(stills_usd + total_draft_usd + total_final_usd + total_upscale_usd + watch_est["total_usd"], 2)
     buffered_total = round(clean_total + total_draft_usd * 0.5, 2)
+    tournament_2x_drafts_usd = round(total_draft_usd * 2.0, 4)
+    tournament_total = round(clean_total + total_draft_usd, 2)
 
     return {
         "project_dir": str(proj),
@@ -325,11 +331,13 @@ def compute_plan_cost(
         "totals": {
             "stills_usd": stills_usd,
             "drafts_480p_usd": total_draft_usd,
+            "tournament_2x_drafts_usd": tournament_2x_drafts_usd,
             "final_video_usd": total_final_usd,
             "seedvr2_upscale_usd": total_upscale_usd,
             "watch_usd": watch_est["total_usd"],
             "clean_pass_total_usd": clean_total,
             "with_draft_reroll_buffer_usd": buffered_total,
+            "with_2x_tournament_total_usd": tournament_total,
         },
     }
 
@@ -366,6 +374,7 @@ def _format_plan_cost(rep: dict) -> str:
         f"  Watch ({w['model']} @ {w['fps']:g}fps x{w['passes']}):        ${t['watch_usd']:.2f}",
         f"  -----------------------------------------------------------",
         f"  Estimated Total (1x clean pass):              ${t['clean_pass_total_usd']:.2f}",
+        f"  Estimated Total (2x 480p tournament + 1080p): ${t['with_2x_tournament_total_usd']:.2f}",
         f"  Estimated Total (1.5x draft reroll buffer):   ${t['with_draft_reroll_buffer_usd']:.2f}",
     ]
     return "\n".join(lines)
@@ -385,12 +394,37 @@ def _select_units(plan: dict, unit_id: str | None) -> list[dict]:
     return hit
 
 
+def _load_tournament_winners(project_dir: Path) -> dict:
+    wp = project_dir / "cuts" / "tournament_winners.json"
+    if not wp.is_file():
+        return {}
+    try:
+        data = json.loads(wp.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
 def find_latest_draft_task_id(project_dir: Path, unit_id: str, part: int = 1, calls: int = 1) -> str | None:
-    """Find the most recent succeeded 480p draft task_id for a compiled unit in <project>/takes/*.json."""
+    """Find the winning (tournament_winners.json) or most recent succeeded 480p draft task_id for a compiled unit."""
+    # 1. Prefer an explicitly judged tournament winner from cuts/tournament_winners.json
+    tw = _load_tournament_winners(project_dir)
+    winners_map = tw.get("winners") if isinstance(tw.get("winners"), dict) else tw
+    if isinstance(winners_map, dict):
+        key = f"{unit_id}_p{part}" if calls > 1 else unit_id
+        for k, v in winners_map.items():
+            if str(k).upper() == key.upper() and isinstance(v, dict):
+                if v.get("winner") == "REJECT_ALL":
+                    continue
+                tid = str(v.get("task_id") or "").strip()
+                if tid:
+                    return tid
+
+    # 2. Fallback to most recent succeeded 480p draft take in <project>/takes/*.json
     takes_dir = project_dir / "takes"
     if not takes_dir.is_dir():
         return None
-    want_prefix = f"{unit_id}_draft" if calls <= 1 else f"{unit_id}_p{part}_draft"
+    want_prefix = f"{unit_id}_" if calls <= 1 else f"{unit_id}_p{part}_"
     candidates: list[tuple[float, str]] = []
     for p in takes_dir.glob("*.json"):
         try:
@@ -469,25 +503,49 @@ def _exec_stills(proj: Path, args) -> int:
     return _run_script("gen.py", argv)
 
 
+def _exec_approve_assets(proj: Path, args) -> int:
+    argv = ["approve-assets", "--project-dir", str(proj)]
+    if getattr(args, "check", False):
+        argv.append("--check")
+    return _run_script("gen.py", argv)
+
+
 def _exec_drafts(proj: Path, args) -> int:
     plan = _load_plan(proj)
     selected = _select_units(plan, getattr(args, "unit", None))
     if not selected:
         print(f"No AI video units in {proj / 'remake' / 'plan.json'} (0 calls, $0.00).")
         return 0
-    if getattr(args, "name", None) and (len(selected) > 1 or int(selected[0].get("calls") or 1) > 1):
+    explicit_name = getattr(args, "name", None)
+    if explicit_name and (len(selected) > 1 or int(selected[0].get("calls") or 1) > 1):
         raise SystemExit("rea-video exec drafts: --name can only be used when running a single single-call unit")
+
+    raw_takes = getattr(args, "takes", None)
+    if raw_takes is None:
+        # In World-Bible Asset-Plate mode, default to a 2-take 480p dailies tournament (A vs B)
+        plan_strat = str(plan.get("strategy") or "").strip().lower()
+        takes = 1 if explicit_name else (2 if plan_strat == "assets" else 1)
+    else:
+        takes = max(1, min(len(_TAKE_LABELS), int(raw_takes)))
+    if explicit_name and takes > 1:
+        raise SystemExit("rea-video exec drafts: --name cannot be combined with --takes > 1")
 
     dry_run = bool(getattr(args, "dry_run", False))
     max_workers = max(1, min(8, int(getattr(args, "workers", DEFAULT_MAX_WORKERS) or DEFAULT_MAX_WORKERS)))
 
-    def _run_unit(u: dict, *, capture: bool = False) -> int:
+    def _run_job(job: dict, *, capture: bool = False) -> int:
+        u = job["unit"]
+        take_idx = int(job["take_idx"])
         uid = str(u["id"])
         calls = max(1, int(u.get("calls") or 1))
         for part in range(1, calls + 1):
             argv = ["video"]
-            if getattr(args, "name", None):
-                argv.append(args.name)
+            if explicit_name:
+                argv.append(explicit_name)
+            elif takes > 1:
+                lbl = _TAKE_LABELS[take_idx]
+                part_tag = f"_p{part}" if calls > 1 else ""
+                argv.append(f"{uid}{part_tag}_{lbl}_draft")
             argv += ["--unit", uid, "--project-dir", str(proj), "--draft"]
             if calls > 1:
                 argv += ["--part", str(part)]
@@ -500,8 +558,346 @@ def _exec_drafts(proj: Path, args) -> int:
                 return rc
         return 0
 
-    waves = _partition_unit_waves(selected, return_last_frame=False)
-    return _run_unit_waves(waves, _run_unit, max_workers=max_workers, dry_run=dry_run)
+    unit_waves = _partition_unit_waves(selected, return_last_frame=False)
+    job_waves: list[list[dict]] = []
+    for wave in unit_waves:
+        jobs = [{"unit": u, "take_idx": t_idx} for u in wave for t_idx in range(takes)]
+        job_waves.append(jobs)
+    return _run_unit_waves(job_waves, _run_job, max_workers=max_workers, dry_run=dry_run)
+
+
+def _measure_clip_motion(video_path: Path, sample_every: int = 4) -> dict:
+    """$0 local pixel-motion floor measurement (works on any video domain via OpenCV when installed)."""
+    if not video_path.is_file():
+        return {"available": False, "moving_px_pct": None, "near_still_pct": None, "frames_sampled": 0}
+    try:
+        import cv2
+        import numpy as np
+    except Exception:
+        return {"available": False, "moving_px_pct": None, "near_still_pct": None, "frames_sampled": 0}
+
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        return {"available": False, "moving_px_pct": None, "near_still_pct": None, "frames_sampled": 0}
+    prev = None
+    ratios: list[float] = []
+    idx = 0
+    try:
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                break
+            if idx % max(1, sample_every) == 0:
+                small = cv2.resize(frame, (160, 90))
+                gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+                if prev is not None:
+                    diff = cv2.absdiff(gray, prev)
+                    ratios.append(float((diff > 14).mean()))
+                prev = gray
+            idx += 1
+    finally:
+        cap.release()
+    if not ratios:
+        return {"available": True, "moving_px_pct": 0.0, "near_still_pct": 100.0, "frames_sampled": 0}
+    moving_pct = round(100.0 * sum(ratios) / len(ratios), 1)
+    near_still_pct = round(100.0 * sum(1 for r in ratios if r < 0.02) / len(ratios), 1)
+    return {
+        "available": True,
+        "moving_px_pct": moving_pct,
+        "near_still_pct": near_still_pct,
+        "frames_sampled": len(ratios),
+    }
+
+
+def _find_unit_draft_takes(project_dir: Path, unit_id: str, part: int = 1, calls: int = 1) -> list[dict]:
+    """Return succeeded 480p draft takes for a unit, ordered cleanly for tournament judging."""
+    takes_dir = project_dir / "takes"
+    if not takes_dir.is_dir():
+        return []
+    want_prefix = f"{unit_id}_" if calls <= 1 else f"{unit_id}_p{part}_"
+    found: list[dict] = []
+    label_re = re.compile(rf"^{re.escape(unit_id)}(?:_p{part})?_([A-Z])(?:_draft)?$", re.I)
+
+    for p in sorted(takes_dir.glob("*.json")):
+        try:
+            d = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(d, dict) or d.get("status") != "succeeded":
+            continue
+        tid = str(d.get("task_id") or "").strip()
+        if not tid:
+            continue
+        req = d.get("request") or {}
+        is_draft = (d.get("mode") == "480p-draft") or bool(req.get("draft"))
+        if not is_draft:
+            continue
+        rec_uid = str(d.get("unit_id") or "")
+        name = str(d.get("name") or p.stem)
+        matches = (rec_uid.upper() == unit_id.upper()) or name.lower().startswith(want_prefix.lower())
+        if calls > 1 and f"_p{part}_" not in name.lower() and not name.lower().startswith(want_prefix.lower()):
+            continue
+        if not matches:
+            continue
+        vid = p.with_suffix(".mp4")
+        if not vid.is_file() and d.get("output_file"):
+            cand_v = Path(str(d["output_file"]))
+            if cand_v.is_file():
+                vid = cand_v
+        m = label_re.match(name)
+        explicit_lbl = m.group(1).upper() if m else ""
+        found.append({
+            "name": name,
+            "explicit_label": explicit_lbl,
+            "task_id": tid,
+            "video_path": str(vid.resolve()) if vid.is_file() else str(vid),
+            "video_exists": vid.is_file(),
+            "meta_path": str(p.resolve()),
+            "mtime": p.stat().st_mtime,
+        })
+
+    # Sort labeled takes alphabetically (A, B, C...), unlabeled chronologically
+    found.sort(key=lambda x: (0 if x["explicit_label"] else 1, x["explicit_label"] or "", x["mtime"]))
+    used_labels: set[str] = set()
+    for idx, item in enumerate(found):
+        lbl = item["explicit_label"]
+        if not lbl or lbl in used_labels:
+            lbl = next((c for c in _TAKE_LABELS if c not in used_labels), f"T{idx + 1}")
+        used_labels.add(lbl)
+        item["label"] = lbl
+    return found
+
+
+def _build_tournament_reel(takes: list[dict], out_mp4: Path) -> Path:
+    """Concatenate labeled takes sequentially into one full-resolution reel with unmixed per-take audio."""
+    out_mp4.parent.mkdir(parents=True, exist_ok=True)
+    if len(takes) == 1:
+        shutil.copy2(takes[0]["video_path"], out_mp4)
+        return out_mp4
+
+    cmd = ["ffmpeg", "-y", "-v", "error"]
+    for t in takes:
+        cmd += ["-i", t["video_path"]]
+
+    vf_parts = []
+    concat_in = []
+    for i, t in enumerate(takes):
+        lbl = t["label"].replace(":", "").replace("'", "")
+        vf_parts.append(
+            f"[{i}:v]scale=854:480:force_original_aspect_ratio=decrease,"
+            f"pad=854:480:(ow-iw)/2:(oh-ih)/2,fps=24,setsar=1,"
+            f"drawbox=x=16:y=16:w=160:h=46:color=black@0.72:t=fill,"
+            f"drawtext=text='TAKE {lbl}':x=30:y=28:fontsize=28:fontcolor=white[v{i}]"
+        )
+        vf_parts.append(f"[{i}:a]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo[a{i}]")
+        concat_in.append(f"[v{i}][a{i}]")
+
+    vf_parts.append(f"{''.join(concat_in)}concat=n={len(takes)}:v=1:a=1[vout][aout]")
+    cmd += [
+        "-filter_complex", ";".join(vf_parts),
+        "-map", "[vout]", "-map", "[aout]",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "20",
+        "-c:a", "aac", "-b:a", "192k",
+        str(out_mp4),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        # Fallback if a clip lacks an audio stream or drawtext filter is missing
+        cmd_fb = ["ffmpeg", "-y", "-v", "error"]
+        for t in takes:
+            cmd_fb += ["-i", t["video_path"]]
+        fb_parts = []
+        fb_in = []
+        for i in range(len(takes)):
+            fb_parts.append(
+                f"[{i}:v]scale=854:480:force_original_aspect_ratio=decrease,"
+                f"pad=854:480:(ow-iw)/2:(oh-ih)/2,fps=24,setsar=1[v{i}]"
+            )
+            fb_in.append(f"[v{i}]")
+        fb_parts.append(f"{''.join(fb_in)}concat=n={len(takes)}:v=1:a=0[vout]")
+        cmd_fb += ["-filter_complex", ";".join(fb_parts), "-map", "[vout]", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(out_mp4)]
+        subprocess.run(cmd_fb, check=True)
+    return out_mp4
+
+
+def _parse_judge_verdict(text: str, valid_labels: list[str]) -> dict:
+    """Extract the machine-parseable JSON verdict from watch.py output."""
+    candidates = re.findall(r"\{[^{}]*\"winner\"[^{}]*\}", text, re.S)
+    for raw in reversed(candidates):
+        try:
+            obj = json.loads(raw)
+            w = str(obj.get("winner") or "").strip().upper()
+            if w in valid_labels or w == "REJECT_ALL":
+                return {
+                    "winner": w,
+                    "confidence": str(obj.get("confidence") or "medium").lower(),
+                    "reroll_needed": bool(obj.get("reroll_needed", w == "REJECT_ALL")),
+                    "reason": str(obj.get("reason") or "").strip(),
+                }
+        except Exception:
+            continue
+    # Graceful text fallback
+    m = re.search(r"\bWINNER\s*[:=-]\s*(REJECT_ALL|[A-Z])\b", text, re.I)
+    if m:
+        w = m.group(1).upper()
+        if w in valid_labels or w == "REJECT_ALL":
+            return {"winner": w, "confidence": "medium", "reroll_needed": w == "REJECT_ALL", "reason": "Parsed from critique text."}
+    return {"winner": "REJECT_ALL", "confidence": "low", "reroll_needed": True, "reason": "Could not parse clear winner verdict from critique."}
+
+
+def _exec_judge(proj: Path, args) -> int:
+    """$0 motion floor + unprimed blind-critic tournament judging (writes cuts/tournament_winners.json)."""
+    plan = _load_plan(proj)
+    selected = _select_units(plan, getattr(args, "unit", None))
+    if not selected:
+        print(f"No AI video units in {proj / 'remake' / 'plan.json'} (0 calls, $0.00).")
+        return 0
+
+    dry_run = bool(getattr(args, "dry_run", False))
+    judge_model = getattr(args, "model", None) or DEFAULT_JUDGE_MODEL
+    fps = float(getattr(args, "fps", 24.0) or 24.0)
+    resolution = str(getattr(args, "resolution", "high") or "high")
+    thinking = str(getattr(args, "thinking", "medium") or "medium")
+    extra_refs = [str(_resolve_input_path(proj, r)) for r in (getattr(args, "ref_image", None) or [])]
+
+    winners_path = proj / "cuts" / "tournament_winners.json"
+    existing = _load_tournament_winners(proj)
+    winners_map: dict[str, dict] = dict(existing.get("winners") or {}) if isinstance(existing.get("winners"), dict) else {}
+
+    summary_items: list[dict] = []
+    for u in selected:
+        uid = str(u["id"])
+        calls = max(1, int(u.get("calls") or 1))
+        # Collect canonical product/subject reference plates for visual diffing
+        unit_refs: list[str] = list(extra_refs)
+        for r in u.get("refs") or []:
+            if isinstance(r, dict) and r.get("user") and r.get("path"):
+                rp = _resolve_input_path(proj, str(r["path"]))
+                if rp.is_file() and str(rp) not in unit_refs:
+                    unit_refs.append(str(rp))
+
+        for part in range(1, calls + 1):
+            key = f"{uid}_p{part}" if calls > 1 else uid
+            takes = _find_unit_draft_takes(proj, uid, part=part, calls=calls)
+            for t in takes:
+                t["motion"] = _measure_clip_motion(Path(t["video_path"])) if t["video_exists"] else {
+                    "available": False, "moving_px_pct": None, "near_still_pct": None, "frames_sampled": 0,
+                }
+
+            reel_path = proj / "cuts" / f"tournament_{key}.mp4"
+            critique_path = proj / "cuts" / f"judge_{key}.txt"
+            item_info = {
+                "unit_key": key,
+                "unit_id": uid,
+                "part": part,
+                "model": judge_model,
+                "fps": fps,
+                "resolution": resolution,
+                "reel_path": str(reel_path),
+                "ref_images": unit_refs[:4],
+                "takes": [
+                    {
+                        "label": t["label"],
+                        "name": t["name"],
+                        "task_id": t["task_id"],
+                        "video_path": t["video_path"],
+                        "motion": t["motion"],
+                    }
+                    for t in takes
+                ],
+            }
+
+            if dry_run:
+                summary_items.append(item_info)
+                continue
+
+            playable = [t for t in takes if t["video_exists"]]
+            if not playable:
+                raise SystemExit(
+                    f"rea-video exec judge: no succeeded 480p draft video found for {key} in {proj / 'takes'}.\n"
+                    f"  Run `rea-video exec {proj} drafts --unit {uid}` first."
+                )
+
+            _build_tournament_reel(playable, reel_path)
+            labels_list = [t["label"] for t in playable]
+            motion_notes = "; ".join(
+                f"TAKE {t['label']} ({t['name']}): moving_px={t['motion'].get('moving_px_pct')}%, near_still={t['motion'].get('near_still_pct')}%"
+                for t in playable
+            )
+            question = (
+                f"You are an uncompromising, unprimed commercial film critic judging {len(playable)} candidate draft take(s) "
+                f"concatenated back-to-back in this video ({', '.join('TAKE ' + l for l in labels_list)}).\n"
+                f"Objective local pixel-motion readings: {motion_notes}.\n"
+                "Evaluate EVERY take ruthlessly on:\n"
+                "1. Motion & physics: flag any frozen/cinemagraph feel, treadmill running, gravity/limb/object morphs, or teleport cuts.\n"
+                "2. Audio & sound continuity: flag unwanted leaked background music/drones/trailer booms, jarring cut audio jumps, or gibberish.\n"
+                "3. Subject, cast, location, lighting, and product/typography fidelity against any attached reference images.\n"
+                "Pick the single best take to promote to native 1080p, OR output REJECT_ALL if EVERY take has a disqualifying flaw.\n"
+                "End your response with ONE valid JSON object on its own line:\n"
+                f'{{"winner": "{"|".join(labels_list)}|REJECT_ALL", "confidence": "high|medium|low", "reroll_needed": false, "reason": "short concrete reason"}}'
+            )
+
+            argv = [
+                str(reel_path),
+                question,
+                "--project-dir", str(proj),
+                "--model", judge_model,
+                "--fps", str(fps),
+                "--resolution", resolution,
+                "--thinking", thinking,
+                "--out", str(critique_path),
+            ]
+            if unit_refs[:4]:
+                argv += ["--ref-image", *unit_refs[:4]]
+            rc = _run_script("watch.py", argv)
+            if rc != 0:
+                return rc
+
+            critique_txt = critique_path.read_text(encoding="utf-8") if critique_path.is_file() else ""
+            verdict = _parse_judge_verdict(critique_txt, labels_list)
+            win_take = next((t for t in playable if t["label"] == verdict["winner"]), None)
+            record = {
+                "unit_id": uid,
+                "part": part,
+                "winner": verdict["winner"],
+                "task_id": win_take["task_id"] if win_take else None,
+                "take_name": win_take["name"] if win_take else None,
+                "video_path": win_take["video_path"] if win_take else None,
+                "confidence": verdict["confidence"],
+                "reroll_needed": verdict["reroll_needed"],
+                "reason": verdict["reason"],
+                "model": judge_model,
+                "reel_path": str(reel_path),
+                "critique_path": str(critique_path),
+                "takes": item_info["takes"],
+                "judged_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            winners_map[key] = record
+            summary_items.append(record)
+
+    if dry_run:
+        print(json.dumps({
+            "dry_run": True,
+            "project_dir": str(proj),
+            "judge_model": judge_model,
+            "units": summary_items,
+        }, indent=2))
+        return 0
+
+    winners_path.parent.mkdir(parents=True, exist_ok=True)
+    winners_path.write_text(
+        json.dumps({
+            "schema_version": 1,
+            "project_dir": str(proj),
+            "updated": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "winners": winners_map,
+        }, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    print(f"OK TOURNAMENT WINNERS -> {winners_path}")
+    for rec in summary_items:
+        print(f"  {rec['unit_id']}: WINNER={rec['winner']} ({rec.get('take_name') or 're-roll'}) — {rec.get('reason')}")
+    return 0
 
 
 def _exec_promote(proj: Path, args) -> int:
@@ -671,7 +1067,9 @@ def cmd_exec(args) -> int:
     handlers = {
         "plan-cost": _exec_plan_cost,
         "stills": _exec_stills,
+        "approve-assets": _exec_approve_assets,
         "drafts": _exec_drafts,
+        "judge": _exec_judge,
         "promote": _exec_promote,
         "tiles": _exec_tiles,
         "watch": _exec_watch,
@@ -688,7 +1086,7 @@ def register_exec_args(subparsers) -> argparse.ArgumentParser:
     """Register the `exec` subcommand on rea-video's top-level argparse subparsers."""
     ex = subparsers.add_parser(
         "exec",
-        help="Execute compiled Amory studio plans (plan-cost, stills, drafts, promote, tiles, watch, deliver, recipe)",
+        help="Execute compiled Amory studio plans (plan-cost, stills, approve-assets, drafts, judge, promote, tiles, watch, deliver, recipe)",
     )
     ex.add_argument("project_dir", help="Project directory containing remake/plan.json")
     ex_sub = ex.add_subparsers(dest="exec_cmd", required=True)
@@ -705,12 +1103,25 @@ def register_exec_args(subparsers) -> argparse.ArgumentParser:
     st.add_argument("--workers", type=int, default=DEFAULT_MAX_WORKERS, help=f"Concurrent workers for independent stills (default: {DEFAULT_MAX_WORKERS})")
     st.add_argument("--dry-run", action="store_true", help="$0 dry run (zero paid API calls)")
 
-    dr = ex_sub.add_parser("drafts", help="Roll 480p Seedance 2.5 Flagship drafts for compiled unit(s)")
+    aa = ex_sub.add_parser("approve-assets", help="Seal approved World Bible / redrawn plates with SHA-256 lock -> remake/approved_assets.json")
+    aa.add_argument("--check", action="store_true", help="Verify existing seal without updating")
+
+    dr = ex_sub.add_parser("drafts", help="Roll 480p Seedance 2.5 Flagship drafts (default 2-take tournament in assets mode)")
     dr.add_argument("--unit", default=None, help="Single compiled unit ID (default: all units in plan.json)")
-    dr.add_argument("--name", default=None, help="Optional take name (single unit only)")
+    dr.add_argument("--takes", type=int, default=None, help="Parallel independent 480p takes per unit (default: 2 in assets mode, 1 otherwise)")
+    dr.add_argument("--name", default=None, help="Optional take name (single unit, 1 take only)")
     dr.add_argument("--ratio", default=None, help="Optional aspect ratio override")
-    dr.add_argument("--workers", type=int, default=DEFAULT_MAX_WORKERS, help=f"Concurrent workers for independent units (default: {DEFAULT_MAX_WORKERS})")
+    dr.add_argument("--workers", type=int, default=DEFAULT_MAX_WORKERS, help=f"Concurrent workers for independent units/takes (default: {DEFAULT_MAX_WORKERS})")
     dr.add_argument("--dry-run", action="store_true", help="$0 dry run (zero paid API calls)")
+
+    jg = ex_sub.add_parser("judge", help="Run $0 motion check + unprimed blind-critic tournament judge -> cuts/tournament_winners.json")
+    jg.add_argument("--unit", default=None, help="Single compiled unit ID (default: all units in plan.json)")
+    jg.add_argument("--model", default=DEFAULT_JUDGE_MODEL, help=f"Blind critic model (default: {DEFAULT_JUDGE_MODEL})")
+    jg.add_argument("--fps", type=float, default=24.0)
+    jg.add_argument("--resolution", choices=["low", "medium", "high"], default="high")
+    jg.add_argument("--thinking", choices=["low", "medium", "high"], default="medium")
+    jg.add_argument("--ref-image", nargs="*", default=[])
+    jg.add_argument("--dry-run", action="store_true", help="$0 dry run (zero paid API calls)")
 
     pr = ex_sub.add_parser("promote", help="Promote approved 480p draft(s) to exact-seed native 1080p 10-bit Flagship")
     pr.add_argument("--unit", default=None, help="Single compiled unit ID (default: all units in plan.json)")

@@ -1061,6 +1061,141 @@ class TestAmoryExecAndStudio(unittest.TestCase):
             gen.cmd_stills_from_plan(ns_over)
         self.assertIn("STILL PROMPT TAMPER DETECTED", str(ctx.exception))
 
+    def test_exec_assets_tournament_drafts_judge_approve_and_winner_promote(self):
+        gen = _load_script_module("amory_gen_assets_test", GEN_PY)
+        prod_plate = self.tmp / "studio_prod.png"
+        prod_plate.write_bytes(b"\x89PNG\r\n\x1a\nPROD")
+        p1 = "Shot 1 (0-4s): Technician strides across workshop. Shot 2 (4-8s): Hands lift precision gauge. No BGM."
+        p2 = "Shot 3 (0-4s): Macro glide across precision watch dial under key light. No BGM."
+        units = [
+            {
+                "id": "G1", "shots": [1, 2], "start": 0.0, "end": 8.0, "ranges": [[0.0, 8.0]],
+                "duration": 8.0, "generate_s": 8.0, "calls": 1, "call_s": 8,
+                "mode": "multi_shot", "label": "ai_video", "strategy": "assets", "video_ref": "none",
+                "refs": [
+                    {"tag": "@图片1", "user": True, "path": "remake/assets/cast_a.png", "what": "Technician"},
+                    {"tag": "@图片2", "user": True, "path": "remake/assets/loc_s1.png", "what": "Workshop"},
+                ],
+                "inputs": [{"kind": "text", "need": "yes"}, {"kind": "ref_image", "need": "yes"}],
+                "draft": "Draft G1",
+            },
+            {
+                "id": "G2", "shots": [3], "start": 8.0, "end": 12.0, "ranges": [[8.0, 12.0]],
+                "duration": 4.0, "generate_s": 4.0, "calls": 1, "call_s": 4,
+                "mode": "single_shot", "label": "ai_video", "strategy": "assets", "video_ref": "none",
+                "refs": [
+                    {"tag": "@图片1", "user": True, "path": "remake/assets/loc_s2.png", "what": "Macro bench"},
+                    {"tag": "@图片2", "user": True, "path": str(prod_plate), "what": "Hero watch"},
+                ],
+                "inputs": [{"kind": "text", "need": "yes"}, {"kind": "ref_image", "need": "yes"}],
+                "draft": "Draft G2",
+            },
+        ]
+        image_tasks = [
+            {"id": "cast_a", "shot": 1, "role": "cast_plate", "method": "t2i", "image_ref": "none",
+             "refs": [], "product_refs": [], "prompt": "Naturalistic portrait of technician.", "target": "remake/assets/cast_a.png"},
+            {"id": "loc_s1", "shot": 1, "role": "location_plate", "method": "t2i", "image_ref": "none",
+             "refs": [], "product_refs": [], "prompt": "Empty sunlit workshop wide plate.", "target": "remake/assets/loc_s1.png"},
+            {"id": "loc_s2", "shot": 3, "role": "location_plate", "method": "i2i", "image_ref": "none",
+             "refs": ["`remake/assets/loc_s1.png` (primary location plate)"], "product_refs": [],
+             "prompt": "Empty macro bench matching primary sunlight.", "target": "remake/assets/loc_s2.png"},
+        ]
+        proj = _make_compiled_project(
+            self.tmp / "assets_spot",
+            units=units,
+            prompts={"G1": p1, "G2": p2},
+            image_tasks=image_tasks,
+            strategy="assets",
+            duration=12.0,
+            brand_plate=prod_plate,
+        )
+
+        # 1. Still waves partition Wave-2 loc_s2 strictly after Wave-1 (cast_a + loc_s1) and dry-run wires anchor!
+        waves = gen._partition_still_waves(image_tasks)
+        self.assertEqual(len(waves), 2)
+        self.assertEqual({t["id"] for t in waves[0]}, {"cast_a", "loc_s1"})
+        self.assertEqual([t["id"] for t in waves[1]], ["loc_s2"])
+        p_stills = self._run_gen(["stills-from-plan", "--project-dir", str(proj), "--dry-run"])
+        self.assertEqual(p_stills.returncode, 0, p_stills.stderr)
+        st_json = json.loads(p_stills.stdout)
+        loc2_dry = next(t for t in st_json["tasks"] if t["target"] == "remake/assets/loc_s2.png")
+        self.assertTrue(any(r.endswith("remake/assets/loc_s1.png") for r in loc2_dry["refs"]), loc2_dry["refs"])
+        self.assertFalse(any("studio_prod.png" in r for r in loc2_dry["refs"]))
+
+        # 2. Materialize plates + seal via approve-assets + verify tamper detection
+        (proj / "remake" / "assets").mkdir(parents=True, exist_ok=True)
+        for nm in ("cast_a.png", "loc_s1.png", "loc_s2.png"):
+            (proj / "remake" / "assets" / nm).write_bytes(b"\x89PNG\r\n\x1a\n" + nm.encode())
+        rc_aa, out_aa = self._invoke_exec([str(proj), "approve-assets"])
+        self.assertEqual(rc_aa, 0, out_aa)
+        self.assertTrue((proj / "remake" / "approved_assets.json").is_file())
+        rc_chk, _ = self._invoke_exec([str(proj), "approve-assets", "--check"])
+        self.assertEqual(rc_chk, 0)
+
+        # 3. plan-cost includes 2x 480p tournament totals
+        rc_pc, out_pc = self._invoke_exec([str(proj), "plan-cost", "--json"])
+        self.assertEqual(rc_pc, 0)
+        pc_data = json.loads(out_pc)
+        self.assertAlmostEqual(pc_data["totals"]["tournament_2x_drafts_usd"], pc_data["totals"]["drafts_480p_usd"] * 2, places=4)
+        self.assertGreater(pc_data["totals"]["with_2x_tournament_total_usd"], pc_data["totals"]["clean_pass_total_usd"])
+
+        # 4. In `assets` mode, `exec drafts --dry-run` defaults to 2 parallel takes (A & B) per unit (4 calls total)
+        seen_argv: list[list[str]] = []
+        def _cap_draft(script_name: str, argv: list[str], *, capture: bool = False) -> int:
+            seen_argv.append(list(argv))
+            return 0
+        with mock.patch.object(amory_exec, "_run_script", side_effect=_cap_draft):
+            rc_dr, _ = self._invoke_exec([str(proj), "drafts", "--dry-run"])
+        self.assertEqual(rc_dr, 0)
+        self.assertEqual(len(seen_argv), 4)
+        take_names = [a[1] for a in seen_argv]
+        self.assertEqual(take_names, ["G1_A_draft", "G1_B_draft", "G2_A_draft", "G2_B_draft"])
+
+        # 5. Create succeeded draft takes A & B for G1 -> run `judge` (mocked watch.py picking B) -> `promote` picks B!
+        takes_dir = proj / "takes"
+        takes_dir.mkdir(exist_ok=True)
+        for lbl, tid in (("A", "cgt-g1-take-a"), ("B", "cgt-g1-take-b")):
+            mp4 = _make_tiny_mp4(takes_dir / f"G1_{lbl}_draft.mp4", dur_s=0.4)
+            (takes_dir / f"G1_{lbl}_draft.json").write_text(json.dumps({
+                "name": f"G1_{lbl}_draft", "unit_id": "G1", "task_id": tid,
+                "status": "succeeded", "mode": "480p-draft", "output_file": str(mp4),
+                "request": {"draft": True, "duration": 8},
+            }), encoding="utf-8")
+
+        rc_jd, out_jd = self._invoke_exec([str(proj), "judge", "--unit", "G1", "--dry-run"])
+        self.assertEqual(rc_jd, 0)
+        jd_data = json.loads(out_jd)
+        self.assertEqual(jd_data["judge_model"], "gemini-4-hydrogen")
+        self.assertEqual([t["label"] for t in jd_data["units"][0]["takes"]], ["A", "B"])
+
+        def _fake_watch(script_name: str, argv: list[str], *, capture: bool = False) -> int:
+            self.assertEqual(script_name, "watch.py")
+            out_idx = argv.index("--out") + 1
+            Path(argv[out_idx]).write_text(
+                'TAKE A drags slightly. TAKE B has lively motion and crisp sound.\n'
+                '{"winner": "B", "confidence": "high", "reroll_needed": false, "reason": "Clean motion and audio"}\n',
+                encoding="utf-8",
+            )
+            return 0
+
+        with mock.patch.object(amory_exec, "_run_script", side_effect=_fake_watch):
+            rc_j, _ = self._invoke_exec([str(proj), "judge", "--unit", "G1"])
+        self.assertEqual(rc_j, 0)
+        tw = json.loads((proj / "cuts" / "tournament_winners.json").read_text(encoding="utf-8"))
+        self.assertEqual(tw["winners"]["G1"]["winner"], "B")
+        self.assertEqual(tw["winners"]["G1"]["task_id"], "cgt-g1-take-b")
+
+        # Promote automatically picks judged winner `cgt-g1-take-b` (even if A has a newer mtime!)
+        os.utime(takes_dir / "G1_A_draft.json", (time.time() + 100, time.time() + 100))
+        self.assertEqual(amory_exec.find_latest_draft_task_id(proj, "G1"), "cgt-g1-take-b")
+        pr_proc = subprocess.run(
+            [sys.executable, "-m", "rea_video.cli", "exec", str(proj), "promote", "--unit", "G1", "--dry-run"],
+            capture_output=True, text=True, check=False, env=self.env, cwd=str(REPO_ROOT),
+        )
+        self.assertEqual(pr_proc.returncode, 0, pr_proc.stderr)
+        self.assertIn("cgt-g1-take-b", pr_proc.stdout)
+        self.assertIn('"resolution": "1080p"', pr_proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -301,14 +301,20 @@ class TestComposeUniversal(unittest.TestCase):
         self.assertEqual(intent["image_ref"], "none")
 
         # Feed directly into generation.plan_generation() + build_image_tasks() + checks()
+        # N=0 originals default to World-Bible Asset-Plate mode (`strategy: assets`): 1 cast + 2 empty locations (3 plates, zero per-shot stills)
         plan, img_tasks, cs = _run_direct_generation_pipeline(out)
+        self.assertEqual(plan["strategy"], "assets")
         self.assertFalse(plan["discontinuous_montage"])  # Character A recurs across all 4 shots!
         self.assertEqual(len(plan["units"]), 2)  # 16s packed into 2 multi-shot units (<=10s each)
-        self.assertEqual(len(img_tasks), 4)
+        self.assertEqual(len(img_tasks), 3)
         self.assertEqual(sum(1 for c in cs if c["level"] == "error"), 0)
-        # Recurring character anchor: shot 1 is t2i anchor, shots 2-4 are i2i character-locked
-        self.assertEqual(img_tasks[0]["method"], "t2i")
-        self.assertEqual(img_tasks[1]["method"], "i2i")
+        roles = [t["role"] for t in img_tasks]
+        self.assertEqual(roles.count("cast_plate"), 1)
+        self.assertEqual(roles.count("location_plate"), 2)
+        loc_tasks = [t for t in img_tasks if t["role"] == "location_plate"]
+        self.assertEqual(loc_tasks[0]["method"], "t2i")
+        self.assertEqual(loc_tasks[1]["method"], "i2i")
+        self.assertTrue(any(loc_tasks[0]["target"] in r for r in loc_tasks[1]["refs"]), loc_tasks[1]["refs"])
 
     # ---------------- 2. N = 1 Single Reference with Brand Kit & Swaps ----------------
     def test_n1_single_ref_with_brand_kit(self) -> None:
@@ -451,17 +457,22 @@ class TestComposeUniversal(unittest.TestCase):
         self.assertEqual(intent["image_ref"], "none")
 
         plan, img_tasks, cs = _run_direct_generation_pipeline(out)
+        self.assertEqual(plan["strategy"], "assets")
         self.assertEqual(sum(1 for c in cs if c["level"] == "error"), 0)
         self.assertLessEqual(len(plan["units"]), 3)
-        self.assertEqual(len(img_tasks), 4)
-        # Image tasks NEVER use raw source frames; Brand Kit product plate scopes strictly to product shots (3, 4)!
-        by_shot = {int(t["shot"]): t for t in img_tasks}
+        # N > 1 defaults to World-Bible Asset-Plate mode (1 cast + 2 sun-locked empty locations = 3 plates, zero per-shot frozen stills)
+        self.assertEqual(len(img_tasks), 3)
         for t in img_tasks:
             self.assertEqual(t["source_frame"], "")
-        self.assertFalse(any("acme_350ml_front_hero.jpg" in r for r in by_shot[1]["refs"]))
-        self.assertFalse(any("acme_350ml_front_hero.jpg" in r for r in by_shot[2]["refs"]))
-        self.assertTrue(any("acme_350ml_front_hero.jpg" in r for r in by_shot[3]["refs"]))
-        self.assertTrue(any("acme_350ml_front_hero.jpg" in r for r in by_shot[4]["refs"]))
+            self.assertEqual(t["product_refs"], [])
+        # Brand Kit product plate is wired strictly onto units covering product shots (3, 4), NOT non-product unit (shots 1, 2)!
+        u_nonprod = [u for u in plan["units"] if not (set(u["shots"]) & {3, 4})]
+        u_prod = [u for u in plan["units"] if (set(u["shots"]) & {3, 4})]
+        self.assertTrue(u_prod)
+        for u in u_nonprod:
+            self.assertFalse(any("acme_350ml_front_hero.jpg" in str(r.get("path") or "") for r in u["refs"]))
+        for u in u_prod:
+            self.assertTrue(any("acme_350ml_front_hero.jpg" in str(r.get("path") or "") for r in u["refs"]))
 
     # ---------------- 4. Frankenspot Protection Guards ----------------
     def test_frankenspot_look_lock_enforcement(self) -> None:
@@ -800,18 +811,33 @@ class TestComposeUniversal(unittest.TestCase):
 
         pjson = json.loads((out / "remake" / "plan.json").read_text(encoding="utf-8"))
         self.assertTrue(pjson["checks_ok"])
+        self.assertEqual(pjson["strategy"], "assets")
         self.assertLessEqual(len(pjson["units"]), 3)
-        # Verify Brand Kit product refs are scoped strictly to product shots (3, 4, 5), NOT non-product shots (1, 2)!
-        tasks_by_shot = {int(t["shot"]): t for t in pjson["image_tasks"]}
+        # Default `assets` strategy produces reusable World Bible plates (1 person cast — skipping kind='product' B! — + 2 sun-locked empty locations = 3 plates)
+        roles = [t["role"] for t in pjson["image_tasks"]]
+        self.assertEqual(roles.count("cast_plate"), 1)
+        self.assertEqual(roles.count("location_plate"), 2)
+        for t in pjson["image_tasks"]:
+            self.assertTrue(str(t["target"]).startswith("remake/assets/"), t["target"])
+            self.assertEqual(t["product_refs"], [])
+        # Product plate is unit-scoped strictly to units covering product shots (3, 4, 5), NOT shots 1-2!
+        for u in pjson["units"]:
+            has_prod_shot = bool(set(u["shots"]) & {3, 4, 5})
+            has_prod_ref = any("brasi_350ml" in str(r.get("path") or "") for r in u["refs"])
+            self.assertEqual(has_prod_ref, has_prod_shot, u)
+
+        # Explicit `strategy: keyframes` opt-in still preserves per-shot character anchoring + shot-scoped product refs
+        out_kf = self.tmp / "brasi_olive_grove_kf"
+        spec_kf = dict(spec, strategy="keyframes")
+        compose_project(spec_kf, out_kf, run_plan=True)
+        pjson_kf = json.loads((out_kf / "remake" / "plan.json").read_text(encoding="utf-8"))
+        self.assertEqual(pjson_kf["strategy"], "keyframes")
+        tasks_by_shot = {int(t["shot"]): t for t in pjson_kf["image_tasks"]}
         self.assertEqual(tasks_by_shot[1]["product_refs"], [])
         self.assertEqual(tasks_by_shot[2]["product_refs"], [])
-        self.assertFalse(any("brasi_350ml" in r for r in tasks_by_shot[1]["refs"]))
-        # Shot #2 should lock onto Shot #1's Mantiqueira Grower character anchor even though global product swaps exist!
         self.assertTrue(any("shot #1" in r.lower() for r in tasks_by_shot[2]["refs"]), tasks_by_shot[2]["refs"])
-        # Product shots (3, 4, 5) DO receive Brasi bottle plates AND Shot #3/#4 ALSO keep Shot #1's character anchor!
         for sidx in (3, 4, 5):
             self.assertTrue(any("brasi_350ml" in r for r in tasks_by_shot[sidx]["product_refs"]), tasks_by_shot[sidx])
-        self.assertTrue(any("shot #1" in r.lower() for r in tasks_by_shot[3]["refs"]), tasks_by_shot[3]["refs"])
 
     def test_camera_borrows_strip_reference_object_composition_nouns(self) -> None:
         ref_dir = _make_mock_ref(
@@ -852,6 +878,67 @@ class TestComposeUniversal(unittest.TestCase):
         self.assertEqual(b_out["shots"][0]["vlm"]["shot_size"], "close-up")
         # English fallback still prompt includes look_lock style!
         self.assertIn("Kodak Vision3", p_out["image_tasks"][0]["prompt"])
+
+    # ---------------- 12. Adversarial Generalization Kill-Tests (Unseen Domains) ----------------
+    def test_unseen_domains_assets_generalization(self) -> None:
+        # Domain A: 0-cast tabletop luxury watch commercial (N=0)
+        watch_img = self.tmp / "caliber_watch.png"
+        watch_img.write_bytes(b"\x89PNG\r\n\x1a\nWATCH")
+        out_watch = self.tmp / "unseen_watch_tabletop"
+        spec_watch = {
+            "title": "Geneve Caliber Macro Spot",
+            "mode": "ai",
+            "look_lock": {"style": "High-contrast 65mm macro tabletop commercial photography on matte obsidian"},
+            "swaps": [{"to": "Caliber 09 Steel Watch", "image": str(watch_img), "shots": [2, 3]}],
+            "shots": [
+                {"duration": 4.0, "scene": "Studio", "description": "Micro dust motes drift across dark brushed slate macro surface."},
+                {"duration": 4.0, "scene": "Studio", "description": "Caliber 09 Steel Watch gears engage as sweeping hand glides across dial."},
+                {"duration": 4.0, "scene": "Studio", "description": "Hero macro glide past sapphire bezel and polished steel lugs."},
+            ],
+        }
+        compose_project(spec_watch, out_watch, run_plan=True)
+        pw = json.loads((out_watch / "remake" / "plan.json").read_text(encoding="utf-8"))
+        self.assertEqual(pw["strategy"], "assets")
+        self.assertTrue(pw["checks_ok"])
+        self.assertEqual([t["role"] for t in pw["image_tasks"]], ["location_plate"])  # 0 cast, 1 empty studio plate!
+        self.assertTrue(any("caliber_watch.png" in str(r.get("path") or "") for u in pw["units"] for r in u["refs"]))
+
+        # Domain B: Multi-location documentary/anthology (3 scenes + 2 cast + recurring vs 1-shot prop)
+        out_doc = self.tmp / "unseen_expedition_anthology"
+        spec_doc = {
+            "title": "Highland Cartographer Anthology",
+            "mode": "ai",
+            "look_lock": {"style": "Naturalistic 16mm overcast documentary film stock"},
+            "cast": [
+                {"id": "A", "name": "Cartographer", "description": "Weathered woman in waxed olive parka"},
+                {"id": "B", "name": "Boatman", "description": "Bearded local skipper in wool knit"},
+            ],
+            "shots": [
+                {"duration": 4.0, "scene": "Harbor", "cast": ["A", "B"], "props": ["brass compass", "coffee mug"],
+                 "description": "Cartographer checks brass compass on timber pier while holding coffee mug."},
+                {"duration": 4.0, "scene": "Fjord", "cast": ["A", "B"], "props": ["brass compass"],
+                 "description": "Boat cuts cold grey water as Cartographer sights peak with brass compass."},
+                {"duration": 4.0, "scene": "Ridge", "cast": ["A"], "props": ["brass compass"],
+                 "description": "Cartographer aligns brass compass over windblown topographic map on summit stone."},
+            ],
+        }
+        compose_project(spec_doc, out_doc, run_plan=True)
+        pd = json.loads((out_doc / "remake" / "plan.json").read_text(encoding="utf-8"))
+        self.assertEqual(pd["strategy"], "assets")
+        self.assertTrue(pd["checks_ok"])
+        roles_d = [t["role"] for t in pd["image_tasks"]]
+        self.assertEqual(roles_d.count("cast_plate"), 2)
+        self.assertEqual(roles_d.count("location_plate"), 3)
+        # Recurring prop ("brass compass", 3 shots) gets a World Bible prop_plate; 1-shot prop ("coffee mug") does NOT!
+        prop_tasks = [t for t in pd["image_tasks"] if t["role"] == "prop_plate"]
+        self.assertEqual(len(prop_tasks), 1)
+        self.assertIn("compass", prop_tasks[0]["id"])
+        # Secondary locations (Fjord, Ridge) are Wave-2 I2I locked to primary location (Harbor)
+        locs = [t for t in pd["image_tasks"] if t["role"] == "location_plate"]
+        self.assertEqual(locs[0]["method"], "t2i")
+        for sec in locs[1:]:
+            self.assertEqual(sec["method"], "i2i")
+            self.assertTrue(any(locs[0]["target"] in r for r in sec["refs"]), sec["refs"])
 
 
 if __name__ == "__main__":

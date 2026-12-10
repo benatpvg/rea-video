@@ -464,6 +464,90 @@ class TestCompiledPlanArtifactAndModes(unittest.TestCase):
         self.assertEqual(len(g["units"]), 1)
         self.assertTrue(any(r["tag"] == "@视频1" for r in g["units"][0]["refs"]))
 
+    def test_assets_strategy_lint_blocks_first_frame_pin_and_bgm_contradiction(self):
+        pl = Planner()
+        notes = pl.prompting["seedance-2.5"]
+        # 1. Pinning a still as first frame is a hard ERROR in `assets` mode, NOT in `keyframes`
+        pin_prompt = "Use @Image1 as the first frame of the sunlit workshop. Camera slowly tracks forward. No BGM."
+        errs_assets = generation.lint_prompt(pin_prompt, 2, 0, notes, strategy="assets")
+        self.assertTrue(any("first frame" in e.lower() for e in errs_assets), errs_assets)
+        errs_kf = generation.lint_prompt(pin_prompt, 2, 0, notes, strategy="keyframes")
+        self.assertFalse(any("first frame" in e.lower() for e in errs_kf), errs_kf)
+
+        # 2. Contradictory No-BGM + music request is a hard ERROR across strategies
+        bad_audio = "Shot 1 (0-4s): Sprinter crosses wet tarmac with soft acoustic guitar melody underneath. No BGM, no subtitles."
+        errs_audio = generation.lint_prompt(bad_audio, 2, 0, notes, strategy="assets")
+        self.assertTrue(any("contradictory audio" in e.lower() or "bgm" in e.lower() for e in errs_audio), errs_audio)
+
+        # 3. Clean assets prompt with diegetic SFX and No BGM passes cleanly
+        good_prompt = (
+            "【Generation Goal】Dynamic 8s spot.\n"
+            "【Reference Asset Roles】@Image1 defines the watchmaker's face and jacket; @Image2 defines the empty workshop.\n"
+            "【Event Script】Shot 1 (0-4s): Watchmaker strides across @Image2 workshop <SFX: crisp leather footsteps, ticking bench clocks>. "
+            "Shot 2 (4-8s): Hands lift caliper to brass bezel. No BGM, no subtitles.\n"
+            "【Maintain Consistency】Keep lighting and wardrobe consistent."
+        )
+        self.assertEqual(generation.lint_prompt(good_prompt, 2, 0, notes, strategy="assets"), [])
+
+    def test_assets_strategy_per_unit_shots_scoping_and_world_bible(self):
+        with tempfile.TemporaryDirectory() as td:
+            tmp_path = Path(td)
+            prod_img = tmp_path / "chronograph.png"
+            prod_img.write_bytes(b"\x89PNG\r\n\x1a\nFAKEPNG")
+            shots = [
+                _make_shot(1, 0.0, 5.0, desc="Watchmaker enters Geneva studio", assets={"first_frame": "", "last_frame": ""}),
+                _make_shot(2, 5.0, 10.0, desc="Watchmaker polishes lens", assets={"first_frame": "", "last_frame": ""}),
+                _make_shot(3, 10.0, 15.0, desc="Macro sweep of steel chronograph on dark slate", assets={"first_frame": "", "last_frame": ""}),
+                _make_shot(4, 15.0, 20.0, desc="Hero packshot of chronograph under rim light", assets={"first_frame": "", "last_frame": ""}),
+            ]
+            shots[0]["scene"], shots[1]["scene"], shots[2]["scene"], shots[3]["scene"] = "S1", "S1", "S2", "S2"
+            shots[0]["cast"], shots[1]["cast"], shots[2]["cast"], shots[3]["cast"] = ["A"], ["A"], [], []
+            b = _make_breakdown(shots, source_path="", aspect_ratio="16:9", compose_meta={"n_refs": 0})
+            b["whole_video_vlm"] = {
+                "characters": [{"id": "A", "name": "Master Watchmaker", "kind": "person", "look": "Grey-haired artisan in navy coat", "shots": [1, 2]}],
+                "scenes": [
+                    {"id": "S1", "where": "Geneva watchmaking workshop", "when": "morning", "look": "warm window light", "shots": [1, 2]},
+                    {"id": "S2", "where": "Dark slate macro studio table", "when": "studio", "look": "crisp rim light", "shots": [3, 4]},
+                ],
+                "props": [],
+                "style": "35mm tungsten studio",
+            }
+            pl = Planner()
+            model = pl.models["seedance-2.5"]
+            notes = pl.prompting["seedance-2.5"]
+            intent = generation.clean_intent({
+                "model": "seedance-2.5",
+                "mode": "ai",
+                "strategy": "assets",
+                "video_ref": "none",
+                "image_ref": "none",
+                "swaps": [{"from": "", "to": "Steel Chronograph", "image": str(prod_img), "shots": [3, 4], "asset_kind": "product"}],
+                "adapt": [],
+            })
+            g = generation.plan_generation(b, model, intent, new_scene={1, 3}, style={"en": "35mm tungsten studio"}, skip=set(), notes=notes)
+            self.assertEqual(g["strategy"], "assets")
+            self.assertEqual(len(g["units"]), 2)
+            # Unit 1 (shots 1,2) has cast + S1 location, NOT product plate; Unit 2 (shots 3,4) has S2 location + product plate, NOT cast!
+            u1_paths = [str(r.get("path") or "") for r in g["units"][0]["refs"]]
+            u2_paths = [str(r.get("path") or "") for r in g["units"][1]["refs"]]
+            self.assertTrue(any("cast_a.png" in p for p in u1_paths), u1_paths)
+            self.assertTrue(any("loc_s1.png" in p for p in u1_paths), u1_paths)
+            self.assertFalse(any("chronograph.png" in p for p in u1_paths), u1_paths)
+            self.assertFalse(any("cast_a.png" in p for p in u2_paths), u2_paths)
+            self.assertTrue(any("loc_s2.png" in p for p in u2_paths), u2_paths)
+            self.assertTrue(any("chronograph.png" in p for p in u2_paths), u2_paths)
+            # Zero per-shot keyframe refs in assets mode!
+            for u in g["units"]:
+                self.assertFalse(any(r.get("keyframe") for r in u["refs"]))
+                tags = [r["tag"] for r in u["refs"] if r["tag"].startswith("@图片")]
+                self.assertEqual(tags, [f"@图片{i}" for i in range(1, len(tags) + 1)])
+
+    def test_gemini_default_resolution_is_medium(self):
+        from rea_video import gemini
+        import inspect
+        src = inspect.getsource(gemini.GeminiClient._ask_interactions)
+        self.assertIn('os.getenv("REA_GEMINI_RESOLUTION", "medium")', src)
+
 
 if __name__ == "__main__":
     unittest.main()
